@@ -22,7 +22,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: "1.99"
   CARGO_FUZZ_VERSION: "0.13.2"
 
 defaults:
@@ -51,7 +50,8 @@ jobs:
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           working_directory: claumaleon
-      - run: rustup component add rustfmt clippy --toolchain "$RUST_TOOLCHAIN"
+      # mise pins the toolchain through RUSTUP_TOOLCHAIN (1.99 resolves to the latest 1.99.x).
+      - run: rustup component add rustfmt clippy
       - name: Install the fuzz nightly (mise run check compiles the fuzz targets)
         run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' fuzz/rust-toolchain.toml)" --profile minimal --component rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
