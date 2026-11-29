@@ -10,6 +10,7 @@
 #   sparkle.sh sign <file>          sparkle:edSignature="…" length="…" for an update, with the key
 #                                   from $SPARKLE_ED_PRIVATE_KEY (CI) or the login Keychain
 set -euo pipefail
+caller=$PWD
 cd "$(dirname "$0")"
 
 version=2.10.1
@@ -48,10 +49,12 @@ case "${1:-}" in
         ;;
     sign)
         bin=$(tools)
+        file=$2
+        case $file in /*) ;; *) file="$caller/$file" ;; esac
         if [ -n "${SPARKLE_ED_PRIVATE_KEY:-}" ]; then
-            printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | "$bin/sign_update" --ed-key-file - "$2"
+            printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | "$bin/sign_update" --ed-key-file - "$file"
         else
-            "$bin/sign_update" --account "$account" "$2"
+            "$bin/sign_update" --account "$account" "$file"
         fi
         ;;
     *)
