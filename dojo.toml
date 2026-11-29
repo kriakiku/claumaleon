@@ -1,0 +1,5 @@
+[repo]
+name = "claumaleon"
+
+[checks]
+fuzz = true

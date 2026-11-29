@@ -1,0 +1,603 @@
+//! The routing configuration: providers, the default target and per-model routes.
+//!
+//! A [`Config`] is only ever built through [`Config::parse`] or [`Config::validate`], so every
+//! value that reaches the rewrite has passed the checks below: bounded sizes, provider ids that
+//! exist, provider URLs that never carry a key over plain HTTP beyond the loopback interface.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// The largest configuration file, in bytes.
+pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+/// The most providers a configuration may hold.
+pub const MAX_PROVIDERS: usize = 64;
+/// The most per-model routes a configuration may hold.
+pub const MAX_ROUTES: usize = 256;
+/// The most model renames one provider may hold.
+pub const MAX_MODEL_RENAMES: usize = 256;
+/// The most entries of `drop_tools` or `drop_betas` of one provider.
+pub const MAX_LIST: usize = 64;
+/// The longest URL, model name, pattern or prefix, in bytes.
+pub const MAX_TEXT: usize = 512;
+/// The longest provider id, in bytes.
+pub const MAX_PROVIDER_ID: usize = 32;
+
+/// Why a configuration was refused. Messages name the offending field or id, never a key.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// The text is larger than [`MAX_CONFIG_BYTES`].
+    #[error("configuration larger than {MAX_CONFIG_BYTES} bytes")]
+    TooLarge,
+    /// The text is not valid TOML of the expected shape.
+    #[error("configuration does not parse: {0}")]
+    Syntax(String),
+    /// A provider id breaks [`ProviderId`]'s rules.
+    #[error("invalid provider id")]
+    InvalidProviderId,
+    /// A target or route names a provider the configuration does not define.
+    #[error("unknown provider {0}")]
+    UnknownProvider(ProviderId),
+    /// A provider URL is not an absolute `https` URL (or `http` on loopback) without query.
+    #[error("provider {0}: invalid url")]
+    InvalidUrl(ProviderId),
+    /// A model name, pattern or prefix is empty, too long or holds forbidden characters.
+    #[error("invalid text in {0}")]
+    InvalidText(&'static str),
+    /// A list or map is over its limit.
+    #[error("too many entries in {0}")]
+    TooMany(&'static str),
+}
+
+/// A provider id: 1 to [`MAX_PROVIDER_ID`] bytes of `[a-z0-9-]`, starting with a letter or digit,
+/// never `subscription` (the name of the built-in target).
+///
+/// The id doubles as the name of the provider's key in the secret store, so there is exactly one
+/// spelling per provider.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ProviderId(String);
+
+impl ProviderId {
+    /// Checks and wraps `value`.
+    pub fn parse(value: &str) -> Result<Self, ConfigError> {
+        let ok = !value.is_empty()
+            && value.len() <= MAX_PROVIDER_ID
+            && value != Target::SUBSCRIPTION
+            && value.as_bytes()[0].is_ascii_alphanumeric()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if ok {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err(ConfigError::InvalidProviderId)
+        }
+    }
+
+    /// The id as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ProviderId {
+    type Error = ConfigError;
+    fn try_from(value: String) -> Result<Self, ConfigError> {
+        Self::parse(&value)
+    }
+}
+
+impl std::str::FromStr for ProviderId {
+    type Err = ConfigError;
+    fn from_str(value: &str) -> Result<Self, ConfigError> {
+        Self::parse(value)
+    }
+}
+
+impl From<ProviderId> for String {
+    fn from(id: ProviderId) -> String {
+        id.0
+    }
+}
+
+impl fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for ProviderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+/// Where an inference request goes.
+///
+/// Written as the string `subscription` or a provider id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Target {
+    /// Untouched, to Anthropic on the subscription Claude Code is signed in with.
+    Subscription,
+    /// Re-signed with the provider's key and sent to the provider.
+    Provider(ProviderId),
+}
+
+impl Target {
+    /// The spelling of [`Target::Subscription`].
+    pub const SUBSCRIPTION: &'static str = "subscription";
+
+    /// Parses `subscription` or a provider id.
+    pub fn parse(value: &str) -> Result<Self, ConfigError> {
+        if value == Self::SUBSCRIPTION {
+            Ok(Self::Subscription)
+        } else {
+            ProviderId::parse(value).map(Self::Provider)
+        }
+    }
+
+    /// The provider this target names, if any.
+    pub fn provider(&self) -> Option<&ProviderId> {
+        match self {
+            Self::Subscription => None,
+            Self::Provider(id) => Some(id),
+        }
+    }
+}
+
+impl TryFrom<String> for Target {
+    type Error = ConfigError;
+    fn try_from(value: String) -> Result<Self, ConfigError> {
+        Self::parse(&value)
+    }
+}
+
+impl std::str::FromStr for Target {
+    type Err = ConfigError;
+    fn from_str(value: &str) -> Result<Self, ConfigError> {
+        Self::parse(value)
+    }
+}
+
+impl From<Target> for String {
+    fn from(t: Target) -> String {
+        match t {
+            Target::Subscription => Target::SUBSCRIPTION.to_owned(),
+            Target::Provider(id) => id.0,
+        }
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Subscription => f.write_str(Self::SUBSCRIPTION),
+            Self::Provider(id) => f.write_str(id.as_str()),
+        }
+    }
+}
+
+/// How a provider expects its API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthScheme {
+    /// `Authorization: Bearer <key>`.
+    #[serde(rename = "bearer")]
+    Bearer,
+    /// `x-api-key: <key>`, as the Anthropic API does.
+    #[serde(rename = "x-api-key")]
+    XApiKey,
+}
+
+/// A provider speaking the Anthropic Messages API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provider {
+    /// Base URL; the request path is appended to it. `https`, or `http` only on loopback.
+    pub url: String,
+    /// How the key is sent.
+    pub auth: AuthScheme,
+    /// Model renames applied to the request body: Claude Code's name → the provider's name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, String>,
+    /// Tool type prefixes the provider cannot serve; such tools and their history blocks are
+    /// removed from the request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drop_tools: Vec<String>,
+    /// `anthropic-beta` token prefixes removed before the request reaches the provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drop_betas: Vec<String>,
+    /// What happens to Anthropic's server-side advisor tool on the way to this provider.
+    #[serde(default, skip_serializing_if = "AdvisorMode::is_pass")]
+    pub advisor: AdvisorMode,
+    /// The provider's price as a percentage of Anthropic's list price, for cost estimates.
+    #[serde(default = "full_price", skip_serializing_if = "is_full_price")]
+    pub price_percent: u32,
+}
+
+/// The highest [`Provider::price_percent`].
+pub const MAX_PRICE_PERCENT: u32 = 1000;
+
+fn full_price() -> u32 {
+    100
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
+fn is_full_price(p: &u32) -> bool {
+    *p == 100
+}
+
+/// What the proxy does with the advisor tool (`advisor_20260301`) for a provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisorMode {
+    /// Sent as is: the provider runs the advisor itself.
+    #[default]
+    Pass,
+    /// The proxy runs the advisor: the provider sees an ordinary tool, the proxy answers its
+    /// calls with another model and Claude Code sees Anthropic's advisor blocks.
+    Emulate,
+    /// The tool, its history blocks and its beta are removed.
+    Drop,
+}
+
+impl AdvisorMode {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
+    fn is_pass(&self) -> bool {
+        *self == Self::Pass
+    }
+}
+
+/// A model name pattern: an exact name, or a prefix followed by one trailing `*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ModelPattern(String);
+
+impl ModelPattern {
+    /// Checks and wraps `value`: model-name characters, at most one `*`, only at the end.
+    pub fn parse(value: &str) -> Result<Self, ConfigError> {
+        let body = value.strip_suffix('*').unwrap_or(value);
+        if !body.contains('*') && (body.is_empty() || check_text(body).is_ok()) && !value.is_empty()
+        {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err(ConfigError::InvalidText("model pattern"))
+        }
+    }
+
+    /// Whether `model` matches: equal to an exact pattern, or starting with a prefix pattern.
+    pub fn matches(&self, model: &str) -> bool {
+        match self.0.strip_suffix('*') {
+            Some(prefix) => model.starts_with(prefix),
+            None => model == self.0,
+        }
+    }
+
+    /// The pattern as written.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ModelPattern {
+    type Error = ConfigError;
+    fn try_from(value: String) -> Result<Self, ConfigError> {
+        Self::parse(&value)
+    }
+}
+
+impl From<ModelPattern> for String {
+    fn from(p: ModelPattern) -> String {
+        p.0
+    }
+}
+
+/// Sends requests for matching models to a target other than the default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    /// Which models this route takes.
+    pub model: ModelPattern,
+    /// Where they go.
+    pub target: Target,
+}
+
+/// The whole routing configuration.
+///
+/// Requests go to the first route whose pattern matches the request's model, else to
+/// `default`. Providers are kept in id order, so serialization is deterministic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Where requests go when no route matches.
+    #[serde(default = "subscription")]
+    pub default: Target,
+    /// Per-model routes, tried in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<Route>,
+    /// Providers by id.
+    #[serde(default)]
+    pub providers: BTreeMap<ProviderId, Provider>,
+}
+
+fn subscription() -> Target {
+    Target::Subscription
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            default: Target::Subscription,
+            routes: Vec::new(),
+            providers: BTreeMap::new(),
+        }
+    }
+}
+
+impl Config {
+    /// Parses and validates a TOML configuration.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        if text.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::TooLarge);
+        }
+        let config: Config =
+            toml::from_str(text).map_err(|e| ConfigError::Syntax(e.message().to_owned()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// The configuration as TOML; [`Config::parse`] reads it back to an equal value.
+    pub fn to_toml(&self) -> String {
+        toml::to_string(self).unwrap_or_default()
+    }
+
+    /// Checks every limit and reference. A configuration that passes is safe to route with.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.providers.len() > MAX_PROVIDERS {
+            return Err(ConfigError::TooMany("providers"));
+        }
+        if self.routes.len() > MAX_ROUTES {
+            return Err(ConfigError::TooMany("routes"));
+        }
+        for (id, p) in &self.providers {
+            check_url(&p.url).map_err(|()| ConfigError::InvalidUrl(id.clone()))?;
+            if p.models.len() > MAX_MODEL_RENAMES {
+                return Err(ConfigError::TooMany("models"));
+            }
+            for (from, to) in &p.models {
+                check_text(from).map_err(|()| ConfigError::InvalidText("models"))?;
+                check_text(to).map_err(|()| ConfigError::InvalidText("models"))?;
+            }
+            if p.price_percent > MAX_PRICE_PERCENT {
+                return Err(ConfigError::InvalidText("price_percent"));
+            }
+            for (name, list) in [("drop_tools", &p.drop_tools), ("drop_betas", &p.drop_betas)] {
+                if list.len() > MAX_LIST {
+                    return Err(ConfigError::TooMany(name));
+                }
+                for prefix in list {
+                    check_text(prefix).map_err(|()| ConfigError::InvalidText(name))?;
+                }
+            }
+        }
+        for target in std::iter::once(&self.default).chain(self.routes.iter().map(|r| &r.target)) {
+            if let Some(id) = target.provider()
+                && !self.providers.contains_key(id)
+            {
+                return Err(ConfigError::UnknownProvider(id.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `id` is the default target or the target of a route.
+    pub fn uses(&self, id: &ProviderId) -> bool {
+        std::iter::once(&self.default)
+            .chain(self.routes.iter().map(|r| &r.target))
+            .any(|t| t.provider() == Some(id))
+    }
+}
+
+/// 1 to [`MAX_TEXT`] bytes of visible ASCII.
+fn check_text(value: &str) -> Result<(), ()> {
+    let ok =
+        !value.is_empty() && value.len() <= MAX_TEXT && value.bytes().all(|b| b.is_ascii_graphic());
+    if ok { Ok(()) } else { Err(()) }
+}
+
+/// An absolute URL with a host, no query, fragment or user info; `https`, or `http` only when the
+/// host is a loopback name, so a key never crosses a network in clear text.
+fn check_url(url: &str) -> Result<(), ()> {
+    check_text(url)?;
+    let uri: http::Uri = url.parse().map_err(|_| ())?;
+    let host = uri.host().ok_or(())?;
+    let authority = uri.authority().ok_or(())?;
+    if authority.as_str().contains('@') || uri.query().is_some() || url.contains('#') {
+        return Err(());
+    }
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    match uri.scheme_str() {
+        Some("https") => Ok(()),
+        Some("http") if loopback => Ok(()),
+        _ => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const SAMPLE: &str = r#"
+default = "relay"
+
+[[routes]]
+model = "claude-haiku-*"
+target = "subscription"
+
+[providers.relay]
+url = "https://relay.example.com"
+auth = "bearer"
+drop_tools = ["advisor_"]
+drop_betas = ["advisor-tool-"]
+
+[providers.relay.models]
+"claude-opus-5-5" = "vendor/opus"
+
+[providers.direct]
+url = "https://api.example.net/anthropic"
+auth = "x-api-key"
+"#;
+
+    #[test]
+    fn parses_and_round_trips() {
+        let c = Config::parse(SAMPLE).unwrap();
+        assert_eq!(
+            c.default,
+            Target::Provider(ProviderId::parse("relay").unwrap())
+        );
+        assert_eq!(c.providers.len(), 2);
+        assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
+    }
+
+    #[test]
+    fn empty_text_is_the_subscription() {
+        assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn refuses_unknown_targets() {
+        assert_eq!(
+            Config::parse("default = \"ghost\""),
+            Err(ConfigError::UnknownProvider(
+                ProviderId::parse("ghost").unwrap()
+            ))
+        );
+        let text = "[[routes]]\nmodel = \"x\"\ntarget = \"ghost\"\n";
+        assert!(matches!(
+            Config::parse(text),
+            Err(ConfigError::UnknownProvider(_))
+        ));
+    }
+
+    #[test]
+    fn refuses_unknown_fields() {
+        assert!(matches!(
+            Config::parse("defualt = \"subscription\""),
+            Err(ConfigError::Syntax(_))
+        ));
+    }
+
+    #[test]
+    fn provider_ids() {
+        for ok in ["a", "relay-2", "0x"] {
+            assert!(ProviderId::parse(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "subscription",
+            "-a",
+            "A",
+            "a_b",
+            "a/b",
+            "a b",
+            &"a".repeat(33),
+        ] {
+            assert!(ProviderId::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn keys_never_travel_in_clear_text() {
+        for bad in [
+            "http://relay.example.com",
+            "ftp://relay.example.com",
+            "relay.example.com",
+            "https://user:pw@relay.example.com",
+            "https://relay.example.com/?a=b",
+            "https://relay.example.com/#x",
+            "/v1",
+        ] {
+            assert_eq!(check_url(bad), Err(()), "{bad}");
+        }
+        for ok in [
+            "https://relay.example.com",
+            "https://relay.example.com:8443/base",
+            "http://127.0.0.1:9000",
+            "http://localhost:9000",
+            "http://[::1]:9000",
+        ] {
+            assert_eq!(check_url(ok), Ok(()), "{ok}");
+        }
+    }
+
+    #[test]
+    fn model_patterns() {
+        let p = ModelPattern::parse("claude-haiku-*").unwrap();
+        assert!(p.matches("claude-haiku-5-5"));
+        assert!(!p.matches("claude-sonnet-5-5"));
+        let exact = ModelPattern::parse("claude-opus-5").unwrap();
+        assert!(exact.matches("claude-opus-5"));
+        assert!(!exact.matches("claude-opus-5-5"));
+        assert!(ModelPattern::parse("*").unwrap().matches("anything"));
+        for bad in ["", "a*b", "**", "a b"] {
+            assert!(ModelPattern::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn limits_hold() {
+        let mut text = String::new();
+        for i in 0..=MAX_PROVIDERS {
+            text.push_str(&format!(
+                "[providers.p{i}]\nurl = \"https://x.example\"\nauth = \"bearer\"\n"
+            ));
+        }
+        assert_eq!(Config::parse(&text), Err(ConfigError::TooMany("providers")));
+        assert_eq!(
+            Config::parse(&" ".repeat(MAX_CONFIG_BYTES + 1)),
+            Err(ConfigError::TooLarge)
+        );
+        let list = vec!["\"a\""; MAX_LIST + 1].join(",");
+        let text = format!(
+            "[providers.p]\nurl = \"https://x.example\"\nauth = \"bearer\"\ndrop_tools = [{list}]\n"
+        );
+        assert_eq!(
+            Config::parse(&text),
+            Err(ConfigError::TooMany("drop_tools"))
+        );
+        let text =
+            "[providers.p]\nurl = \"https://x.example\"\nauth = \"bearer\"\ndrop_betas = [\"\"]\n";
+        assert_eq!(
+            Config::parse(text),
+            Err(ConfigError::InvalidText("drop_betas"))
+        );
+    }
+
+    #[test]
+    fn uses_sees_default_and_routes() {
+        let c = Config::parse(SAMPLE).unwrap();
+        assert!(c.uses(&ProviderId::parse("relay").unwrap()));
+        assert!(!c.uses(&ProviderId::parse("direct").unwrap()));
+    }
+
+    proptest! {
+        #[test]
+        fn parse_never_panics(text in ".{0,400}") {
+            let _ = Config::parse(&text);
+        }
+
+        #[test]
+        fn accepted_configs_round_trip(id in "[a-z0-9][a-z0-9-]{0,20}", model in "[a-z0-9.-]{1,30}") {
+            prop_assume!(id != Target::SUBSCRIPTION);
+            let text = format!(
+                "default = \"{id}\"\n[[routes]]\nmodel = \"{model}*\"\ntarget = \"subscription\"\n\
+                 [providers.{id}]\nurl = \"https://x.example\"\nauth = \"x-api-key\"\n"
+            );
+            let c = Config::parse(&text).unwrap();
+            prop_assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
+        }
+    }
+}

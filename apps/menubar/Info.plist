@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>dev.kriakiku.claumaleon</string>
+  <key>CFBundleName</key>
+  <string>Claumaleon</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIconName</key>
+  <string>AppIcon</string>
+  <key>CFBundleExecutable</key>
+  <string>Claumaleon</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <!-- Set by bundle.sh: the workspace version of Cargo.toml and the commit count. -->
+  <key>CFBundleShortVersionString</key>
+  <string>0.0.0</string>
+  <key>CFBundleVersion</key>
+  <string>0</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>SUFeedURL</key>
+  <string>https://github.com/kriakiku/claumaleon/releases/latest/download/appcast.xml</string>
+  <key>SUPublicEDKey</key>
+  <string>dVd6VUBwktJY59lujfN2g6AplkICdgE9XSbDTAjgTDI=</string>
+  <key>SUEnableAutomaticChecks</key>
+  <true/>
+  <key>SUVerifyUpdateBeforeExtraction</key>
+  <true/>
+</dict>
+</plist>

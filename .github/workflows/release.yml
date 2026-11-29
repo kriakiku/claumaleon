@@ -1,0 +1,141 @@
+# Publishes Claumaleon when a version tag is pushed: `v` + the workspace version of Cargo.toml
+# (`v0.2.0`; `v0.2.0-beta.1` is a prerelease that the updater does not offer).
+#
+# The release carries Claumaleon.dmg, its Sparkle appcast (appcast.xml, read by the app through
+# …/releases/latest/download/appcast.xml), SHA256SUMS, a cosign bundle, and a build provenance
+# attestation. See apps/menubar/docs/README.md, "Releases and updates", for the secrets.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    name: Build, sign and publish
+    runs-on: macos-26
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      # Optional: a Developer ID makes Gatekeeper and the Keychain trust the app across updates.
+      DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+      DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+      DEVELOPER_ID_IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the commit count is the build number Sparkle compares
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+
+      - name: Check the tag against Cargo.toml
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps |
+            python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "claumaleon"))')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match the workspace version $version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          case "$TAG" in *-*) echo "PRERELEASE=true" >> "$GITHUB_ENV" ;; *) echo "PRERELEASE=false" >> "$GITHUB_ENV" ;; esac
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Import the Developer ID certificate
+        if: env.DEVELOPER_ID_P12 != ''
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -hex 24)
+          printf '%s' "$DEVELOPER_ID_P12" | base64 --decode > "$RUNNER_TEMP/id.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/id.p12" -k "$keychain" -P "$DEVELOPER_ID_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
+          existing=()
+          while read -r k; do existing+=("$(echo "$k" | tr -d '"')"); done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
+          rm "$RUNNER_TEMP/id.p12"
+          echo "CLAUMALEON_SIGN=$DEVELOPER_ID_IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Build Claumaleon.app and Claumaleon.dmg
+        run: bash apps/menubar/bundle.sh
+
+      - name: Notarize
+        if: env.CLAUMALEON_SIGN != '' && env.APPLE_ID != ''
+        run: |
+          xcrun notarytool submit apps/menubar/build/Claumaleon.dmg --wait \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
+          xcrun stapler staple apps/menubar/build/Claumaleon.dmg
+
+      - name: Checksums
+        run: |
+          mkdir dist
+          cp apps/menubar/build/Claumaleon.dmg dist/
+          (cd dist && shasum -a 256 Claumaleon.dmg > SHA256SUMS)
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/Claumaleon.dmg
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign with cosign (keyless)
+        run: cosign sign-blob --yes --bundle dist/Claumaleon.dmg.sigstore.json dist/Claumaleon.dmg
+
+      - name: Draft the release
+        run: |
+          flags=(--draft --verify-tag --title "Claumaleon $VERSION" --generate-notes)
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          gh release create "$TAG" "${flags[@]}"
+
+      - name: Appcast
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then
+            echo "::error::the SPARKLE_ED_PRIVATE_KEY secret is missing (apps/menubar/sparkle.sh export-key)"
+            exit 1
+          fi
+          page="https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/Claumaleon.dmg"
+          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          gh api markdown -f mode=gfm -f context="$GITHUB_REPOSITORY" \
+            -F text=@"$RUNNER_TEMP/notes.md" > "$RUNNER_TEMP/notes.html"
+          build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" apps/menubar/build/Claumaleon.app/Contents/Info.plist)
+          bash apps/menubar/appcast.sh dist/Claumaleon.dmg "$VERSION" "$build" "$url" "$page" \
+            "$RUNNER_TEMP/notes.html" > dist/appcast.xml
+          xmllint --noout dist/appcast.xml
+
+      - name: Publish
+        run: |
+          gh release upload "$TAG" dist/Claumaleon.dmg dist/Claumaleon.dmg.sigstore.json dist/SHA256SUMS dist/appcast.xml
+          if [ "$PRERELEASE" = true ]; then
+            gh release edit "$TAG" --draft=false
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi

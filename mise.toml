@@ -1,0 +1,47 @@
+[tools]
+rust = "1.99"
+"aqua:EmbarkStudios/cargo-deny" = "0.22.0"
+
+[tasks.check]
+description = "Everything CI runs on every push"
+run = [
+  "bash scripts/check-unsafe.sh",
+  "cargo fmt --check",
+  "cargo fmt --check --manifest-path fuzz/Cargo.toml",
+  "cargo check --manifest-path fuzz/Cargo.toml --bins",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo test --workspace",
+  "mise run dojo",
+]
+
+[tasks.dojo]
+description = "dojo check against dojo-registry.toml: an installed dojo, else the checkout in $DOJO_DIR (default ~/Developer/peleda-app/dojo)"
+run = '''
+reg="$PWD/dojo-registry.toml"
+if command -v dojo >/dev/null; then dojo --registry "$reg" check "$PWD"
+else mise exec -C "${DOJO_DIR:-$HOME/Developer/peleda-app/dojo}" -- cargo run -q -p dojo -- --registry "$reg" check "$PWD"; fi
+'''
+
+[tasks.fuzz]
+description = "Fuzz: `mise run fuzz -- all 60` (every target 60 s), `mise run fuzz -- <target> [secs]`, `build`, `list`, `replay <target> <file>`"
+run = "bash fuzz/run.sh"
+
+[tasks.deny]
+description = "Dependency review: advisories, bans, licenses, sources"
+run = "cargo-deny check"
+
+[tasks.keychain]
+description = "The secret store conformance suite against the real login Keychain (test service only)"
+run = "cargo test --workspace -- --ignored keychain"
+
+[tasks.menubar]
+description = "Build apps/menubar/build/Claumaleon.app (menu bar app with the daemon inside)"
+run = "bash apps/menubar/bundle.sh --no-dmg"
+
+[tasks.dmg]
+description = "Build apps/menubar/build/Claumaleon.dmg"
+run = "bash apps/menubar/bundle.sh"
+
+[tasks.sparkle-key]
+description = "The update signing key: prints the public key (creating the pair in the login Keychain); `-- export-key | gh secret set SPARKLE_ED_PRIVATE_KEY` feeds CI"
+run = 'bash apps/menubar/sparkle.sh "${@:-public-key}"'

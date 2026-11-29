@@ -1,0 +1,52 @@
+[package]
+name = "claumaleon-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[package.metadata.dojo]
+kind = "fuzz"
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+http = "1"
+serde_json = "1"
+claumaleon-route = { path = "../crates/route" }
+claumaleon-control = { path = "../crates/control" }
+claumaleon-usage = { path = "../crates/usage" }
+
+[[bin]]
+name = "route_config"
+path = "fuzz_targets/route_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "route_request"
+path = "fuzz_targets/route_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_frame"
+path = "fuzz_targets/control_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "response_stream"
+path = "fuzz_targets/response_stream.rs"
+test = false
+doc = false
+bench = false
+
+[lints.rust]
+unsafe_code = "forbid"

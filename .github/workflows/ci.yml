@@ -1,0 +1,145 @@
+# From dojo's templates/ci.yml. Departures (docs/DECISIONS.md): macOS runners, since the Keychain
+# secret store and the menu bar app only build there; an app job that builds the bundle.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per fuzz target
+        default: "300"
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.99"
+  CARGO_FUZZ_VERSION: "0.13.2"
+
+defaults:
+  run:
+    shell: bash
+    working-directory: claumaleon
+
+jobs:
+  check:
+    name: mise run check
+    if: github.event_name != 'schedule'
+    runs-on: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: claumaleon
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: peleda-app/dojo
+          path: dojo
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          working_directory: claumaleon
+      - run: rustup component add rustfmt clippy --toolchain "$RUST_TOOLCHAIN"
+      - name: Install the fuzz nightly (mise run check compiles the fuzz targets)
+        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' fuzz/rust-toolchain.toml)" --profile minimal --component rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            claumaleon -> target
+            claumaleon/fuzz -> target
+            dojo -> target
+      - name: Install dojo
+        run: cargo install --locked --path ../dojo/apps/dojo
+      - run: mise run check
+
+  dependencies:
+    name: cargo deny
+    if: github.event_name != 'schedule'
+    runs-on: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: claumaleon
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          working_directory: claumaleon
+      - run: mise run deny
+
+  app:
+    name: Claumaleon.app
+    if: github.event_name != 'schedule'
+    runs-on: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: claumaleon
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          working_directory: claumaleon
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: claumaleon -> target
+          key: app
+      - name: Build the app and the disk image (signed ad hoc)
+        run: mise run dmg
+
+  fuzz:
+    name: Fuzz
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: claumaleon
+          persist-credentials: false
+      - name: Install the pinned nightly
+        run: |
+          nightly="$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' fuzz/rust-toolchain.toml)"
+          rustup toolchain install "$nightly" --profile minimal
+          echo "FUZZ_NIGHTLY=$nightly" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: claumaleon/fuzz -> target
+      - name: Install cargo-fuzz
+        run: |
+          if [ "$(cargo-fuzz --version 2>/dev/null)" != "cargo-fuzz $CARGO_FUZZ_VERSION" ]; then
+            cargo "+$FUZZ_NIGHTLY" install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+          fi
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: claumaleon/fuzz/work
+          key: fuzz-work-${{ github.run_id }}
+          restore-keys: fuzz-work-
+      - name: Fuzz every target
+        env:
+          SECONDS_PER_TARGET: ${{ inputs.seconds || '300' }}
+        run: bash fuzz/run.sh all "$SECONDS_PER_TARGET"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: claumaleon/fuzz/artifacts
+          if-no-files-found: ignore

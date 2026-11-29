@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/route",
+  "crates/usage",
+  "crates/control",
+  "crates/secrets",
+  "crates/secrets-keychain",
+  "crates/secrets-memory",
+  "crates/proxy",
+  "crates/daemon",
+  "apps/claumaleon",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+repository = "https://github.com/kriakiku/claumaleon"
+
+[workspace.dependencies]
+claumaleon-route = { path = "crates/route" }
+claumaleon-usage = { path = "crates/usage" }
+claumaleon-control = { path = "crates/control" }
+claumaleon-secrets = { path = "crates/secrets" }
+claumaleon-secrets-keychain = { path = "crates/secrets-keychain" }
+claumaleon-secrets-memory = { path = "crates/secrets-memory" }
+claumaleon-proxy = { path = "crates/proxy" }
+claumaleon-daemon = { path = "crates/daemon" }
+
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+http = "1"
+http-body-util = "0.1"
+hudsucker = { version = "0.25", default-features = false, features = ["rcgen-ca", "rustls-client"] }
+proptest = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+security-framework = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "io-util", "time", "fs", "signal"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

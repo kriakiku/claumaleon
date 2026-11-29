@@ -1,0 +1,12 @@
+/target
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/work
+/apps/menubar/build
+/apps/menubar/.build
+/apps/menubar/*.xcodeproj
+.DS_Store
+AGENTS.local.md
+CLAUDE.local.md
+/apps/menubar/.swiftpm

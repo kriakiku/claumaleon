@@ -1,0 +1,25 @@
+//! Routing configuration and the pure rewrite of Claude Code requests.
+//!
+//! Claude Code stays signed in to the subscription. This crate decides, per
+//! request to `api.anthropic.com`, whether it goes on untouched or is re-signed
+//! with a provider's API key and sent to that provider, and computes exactly
+//! what is sent. It holds no I/O, no clock and no randomness: the proxy feeds it
+//! headers and bytes and applies the result.
+
+pub mod advisor;
+mod beta;
+mod config;
+pub mod message;
+mod rewrite;
+pub mod sse;
+
+pub use beta::{filter_betas, is_claude_code_beta};
+pub use config::{
+    AdvisorMode, AuthScheme, Config, ConfigError, MAX_CONFIG_BYTES, MAX_LIST, MAX_MODEL_RENAMES,
+    MAX_PRICE_PERCENT, MAX_PROVIDER_ID, MAX_PROVIDERS, MAX_ROUTES, MAX_TEXT, ModelPattern,
+    Provider, ProviderId, Route, Target,
+};
+pub use rewrite::{
+    ANTHROPIC_HOST, Credential, MAX_BODY_BYTES, RouteError, Routed, credential, is_inference,
+    request_model, resolve, route, strip_client_betas,
+};

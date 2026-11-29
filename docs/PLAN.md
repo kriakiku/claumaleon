@@ -1,0 +1,30 @@
+# Plan
+
+## Stage 1: switch providers (done)
+
+- Routing configuration: providers, default target, per-model routes (the groundwork for model routing).
+- The rewrite ported from the mitmproxy addon of the maintainer's dotfiles: credentials, betas, identifiers, dropped tools with their history, model renames, fail closed.
+- MITM proxy for `api.anthropic.com` only, CA with a name constraint, key in the Keychain.
+- Daemon with control socket; CLI; Claude Code settings.
+- One app: the daemon inside the bundle, `SMAppService`, management in the app, DMG.
+- SwiftUI menu bar app: switch, providers, keys, routes.
+- Advisor emulation for providers that cannot run Anthropic's advisor tool.
+- Token and cost accounting per provider, model, kind of task and chat; Usage tab and menu summary.
+- CI, tag-driven releases on GitHub, updates through Sparkle.
+
+## Stage 2: models
+
+- Per-model routes in daily use; a model list per provider (what it serves) to offer in the UI.
+- Thinking blocks when a conversation moves between providers mid-session (signatures of one provider are rejected by another; docs/QUESTIONS.md).
+- Provider test request from the UI ("does this key work").
+
+## Stage 3: comfort and visibility
+
+- Last error kind per provider in the status.
+- Debug dump with credentials redacted, switched on from the UI.
+- Replace the dotfiles mitmproxy setup (`claude-mode`, `claude-proxy` LaunchAgent) once development is finished.
+- Developer ID signing and notarization for releases (the workflow is ready; it needs the certificate secrets), so the Keychain never prompts after updates.
+
+## Open ideas
+
+- Removing local paths from the system prompt and the classifier context (docs/QUESTIONS.md).

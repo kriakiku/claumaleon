@@ -1,0 +1,6 @@
+# claumaleon is a personal project (github.com/kriakiku/claumaleon) that follows the rules of
+# peleda-app/dojo without being part of that workspace; `mise run dojo` checks it against this
+# one-entry registry instead of dojo's own.
+[repos.claumaleon]
+tier = "private"
+status = "active"

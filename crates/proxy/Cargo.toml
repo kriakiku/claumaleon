@@ -1,0 +1,32 @@
+[package]
+name = "claumaleon-proxy"
+description = "The MITM proxy service: decrypts only api.anthropic.com with the local CA, routes subscription inference to providers, tunnels everything else untouched"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+claumaleon-route.workspace = true
+claumaleon-secrets.workspace = true
+claumaleon-usage.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hudsucker.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+claumaleon-secrets-memory.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.dojo]
+kind = "library"
