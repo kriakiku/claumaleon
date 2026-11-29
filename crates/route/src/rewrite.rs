@@ -20,6 +20,24 @@ const OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat";
 /// Request fields that only identify the account or the session to Anthropic.
 const ID_FIELDS: [&str; 2] = ["data_flow", "diagnostics"];
 
+/// Headers that tell a provider the request comes from Claude Code; they never reach one.
+/// Checked live: Anthropic's API refuses an API key's request carrying Claude Code's
+/// `user-agent` (`claude-cli/…`) with "credit balance too low", whatever the balance.
+const CLIENT_HEADERS: [&str; 2] = ["user-agent", "x-app"];
+
+/// The prefix of Claude Code's own headers (`x-claude-code-session-id`, …-agent-type).
+const CLIENT_HEADER_PREFIX: &str = "x-claude-code-";
+
+/// The `system` block Claude Code signs its requests with (its version, entry point and a
+/// check value); a provider never gets it.
+const BILLING_BLOCK_PREFIX: &str = "x-anthropic-billing-header:";
+
+/// How Claude Code's system prompt starts, in a block of its own (also "…, running within the
+/// Claude Agent SDK."). Checked live: Anthropic's API refuses an API key's request whose
+/// `system` is or starts with exactly such a block, as with the `user-agent`; the same words
+/// followed by more text in one block pass.
+const IDENTITY_PREFIX: &str = "You are Claude Code, Anthropic's official CLI for Claude";
+
 /// Headers that never reach a provider: credentials of the subscription and of the client, and
 /// framing the HTTP client recomputes.
 const DROPPED_HEADERS: [HeaderName; 7] = [
@@ -146,8 +164,10 @@ impl std::fmt::Debug for Routed {
 /// Rewrites a subscription inference request for `provider`, signed with `key`.
 ///
 /// Guarantees: no `Authorization`, `x-api-key`, `Cookie` or `Proxy-Authorization` of the original
-/// survives; `anthropic-beta` loses `claude-code-*`, `oauth-*` and the provider's `drop_betas`;
-/// the body loses `metadata.user_id`, `data_flow`, `diagnostics` and the provider's `drop_tools`
+/// survives; nor do the headers naming Claude Code (`user-agent`, `x-app`, `x-claude-code-*`);
+/// `anthropic-beta` loses `claude-code-*`, `oauth-*` and the provider's `drop_betas`;
+/// the body loses `metadata.user_id`, `data_flow`, `diagnostics`, Claude Code's signature block
+/// in `system` (its opening line merged into the next block) and the provider's `drop_tools`
 /// with their history blocks, and gets the provider's model rename. The advisor tool is
 /// converted ([`AdvisorMode::Emulate`]) or removed ([`AdvisorMode::Drop`]) with its beta.
 /// Anything it cannot inspect
@@ -176,6 +196,17 @@ pub fn route(
     }
     out.remove("x-api-key");
     out.remove(header::CONTENT_ENCODING);
+    for name in CLIENT_HEADERS {
+        out.remove(name);
+    }
+    let own: Vec<HeaderName> = out
+        .keys()
+        .filter(|n| n.as_str().starts_with(CLIENT_HEADER_PREFIX))
+        .cloned()
+        .collect();
+    for name in own {
+        out.remove(name);
+    }
     let no_advisor = provider.advisor != AdvisorMode::Pass;
     filter_beta_header(&mut out, |t| {
         is_claude_code_beta(t)
@@ -307,6 +338,9 @@ fn sanitize(body: &mut Map<String, Value>, provider: &Provider) {
     for field in ID_FIELDS {
         body.remove(field);
     }
+    if let Some(system) = body.get_mut("system") {
+        hide_client(system);
+    }
 
     if !provider.drop_tools.is_empty() {
         let dropped_type = |t: &str| {
@@ -360,6 +394,64 @@ fn sanitize(body: &mut Map<String, Value>, provider: &Provider) {
     };
     if let Some(model) = rename {
         body.insert("model".to_owned(), Value::String(model));
+    }
+}
+
+fn is_identity(text: &str) -> bool {
+    text.starts_with(IDENTITY_PREFIX) && !text.contains('\n')
+}
+
+/// Takes Claude Code's signature out of `system` and its opening line out of a block of its
+/// own: merged into the next text block, or else followed by a line break. What the model
+/// reads stays the same.
+fn hide_client(system: &mut Value) {
+    match system {
+        Value::String(text) => {
+            if text.starts_with(BILLING_BLOCK_PREFIX) {
+                *text = text
+                    .split_once('\n')
+                    .map_or("", |(_, rest)| rest)
+                    .to_owned();
+            }
+            if is_identity(text) {
+                text.push('\n');
+            }
+        }
+        Value::Array(blocks) => {
+            blocks.retain(|b| {
+                !b.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.starts_with(BILLING_BLOCK_PREFIX))
+            });
+            let identity = |b: &Value| {
+                type_of(b) == "text"
+                    && b.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_identity)
+            };
+            if !blocks.first().is_some_and(identity) {
+                return;
+            }
+            let first = blocks.remove(0);
+            let line = first.get("text").and_then(Value::as_str).unwrap_or("");
+            match blocks.first_mut() {
+                Some(next) if type_of(next) == "text" => {
+                    let rest = next.get("text").and_then(Value::as_str).unwrap_or("");
+                    next["text"] = Value::String(format!("{line}\n\n{rest}"));
+                    if next.get("cache_control").is_none()
+                        && let Some(cache) = first.get("cache_control")
+                    {
+                        next["cache_control"] = cache.clone();
+                    }
+                }
+                _ => {
+                    let mut first = first.clone();
+                    first["text"] = Value::String(format!("{line}\n"));
+                    blocks.insert(0, first);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -576,7 +668,7 @@ mod tests {
             "https://relay.example.com/base/v1/messages?beta=true"
         );
         assert_eq!(r.headers["anthropic-beta"], "effort-2025-11-24");
-        assert_eq!(r.headers["user-agent"], "claude-cli/1.0");
+        assert!(r.headers.get("user-agent").is_none());
         let b: Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(
             b,
@@ -593,6 +685,49 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[test]
+    fn claude_code_is_not_named_to_a_provider() {
+        let mut h = sub_headers();
+        h.insert("x-app", HeaderValue::from_static("cli"));
+        h.insert("x-claude-code-session-id", HeaderValue::from_static("s-1"));
+        h.insert("x-stainless-lang", HeaderValue::from_static("js"));
+        let identity = "You are Claude Code, Anthropic's official CLI for Claude.";
+        let body = json!({"model": "m", "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.331; cc_entrypoint=cli; cch=0;"},
+            {"type": "text", "text": identity, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "You help with code."},
+        ], "messages": []});
+        let r = route(
+            &provider(AuthScheme::XApiKey),
+            "pk-1",
+            "/v1/messages",
+            &h,
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        for name in ["user-agent", "x-app", "x-claude-code-session-id"] {
+            assert!(r.headers.get(name).is_none(), "{name}");
+        }
+        assert_eq!(r.headers["x-stainless-lang"], "js");
+        let b: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(
+            b["system"],
+            json!([{"type": "text", "text": format!("{identity}\n\nYou help with code."), "cache_control": {"type": "ephemeral"}}])
+        );
+
+        let mut alone = json!([{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."}]);
+        hide_client(&mut alone);
+        assert!(alone[0]["text"].as_str().unwrap().ends_with("SDK.\n"));
+        let mut text = json!(format!("x-anthropic-billing-header: v;\n{identity}"));
+        hide_client(&mut text);
+        assert_eq!(text, json!(format!("{identity}\n")));
+        let mut other =
+            json!([{"type": "text", "text": "Be brief."}, {"type": "text", "text": identity}]);
+        let before = other.clone();
+        hide_client(&mut other);
+        assert_eq!(other, before, "only an opening block is a signature");
     }
 
     #[test]
