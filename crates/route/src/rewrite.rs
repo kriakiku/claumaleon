@@ -341,6 +341,11 @@ fn sanitize(body: &mut Map<String, Value>, provider: &Provider) {
     if let Some(system) = body.get_mut("system") {
         hide_client(system);
     }
+    for field in ["system", "tools", "messages"] {
+        if let Some(v) = body.get_mut(field) {
+            unscope_caches(v);
+        }
+    }
 
     if !provider.drop_tools.is_empty() {
         let dropped_type = |t: &str| {
@@ -394,6 +399,26 @@ fn sanitize(body: &mut Map<String, Value>, provider: &Provider) {
     };
     if let Some(model) = rename {
         body.insert("model".to_owned(), Value::String(model));
+    }
+}
+
+/// Removes `scope` from every `cache_control` in `v` (blocks, tools, messages' content).
+/// Claude Code marks its system prompt `scope: "global"`; checked live, an API key's request
+/// is refused for it, once the opening block is no longer Claude Code's ("only valid when
+/// every preceding block is also globally scoped"; tools come first), and without Claude
+/// Code's beta at all. The default scope caches the same prefix for the key's own account.
+fn unscope_caches(v: &mut Value) {
+    match v {
+        Value::Array(items) => items.iter_mut().for_each(unscope_caches),
+        Value::Object(o) => {
+            if let Some(Value::Object(cache)) = o.get_mut("cache_control") {
+                cache.remove("scope");
+            }
+            if let Some(content) = o.get_mut("content") {
+                unscope_caches(content);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -715,6 +740,19 @@ mod tests {
         assert_eq!(
             b["system"],
             json!([{"type": "text", "text": format!("{identity}\n\nYou help with code."), "cache_control": {"type": "ephemeral"}}])
+        );
+
+        let mut scoped = json!({"system": [{"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "scope": "global"}}],
+            "tools": [{"name": "t", "cache_control": {"type": "ephemeral", "scope": "global", "ttl": "1h"}}],
+            "messages": [{"role": "user", "content": [{"type": "tool_result", "content": [{"type": "text", "text": "x", "cache_control": {"scope": "global"}}]}]}]});
+        sanitize(
+            scoped.as_object_mut().unwrap(),
+            &provider(AuthScheme::XApiKey),
+        );
+        assert!(!scoped.to_string().contains("scope"), "{scoped}");
+        assert_eq!(
+            scoped["tools"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
         );
 
         let mut alone = json!([{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."}]);
