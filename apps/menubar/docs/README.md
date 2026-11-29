@@ -53,7 +53,7 @@ Repository secrets (environment `release`):
 
 Without a Developer ID the release is signed ad hoc: the first launch needs *System Settings → Privacy & Security → Open Anyway* (or `xattr -dr com.apple.quarantine /Applications/Claumaleon.app`), and after every update macOS asks again for Keychain access to the CA key and may ask to allow the background item again. Updates installed by Sparkle are not quarantined.
 
-`sparkle.sh` fetches Sparkle's tools (checked against a pinned SHA-256) into `build/sparkle`: `public-key`, `export-key`, `sign <file>`. `appcast.sh` writes the one-item appcast of a release.
+`sparkle.sh` fetches Sparkle's tools (checked against a pinned SHA-256) into `build/sparkle`: `public-key`, `export-key`, `sign <file>`, `verify <file> <signature>` (against `SUPublicEDKey`; the release workflow runs it on the appcast, so a wrong secret fails the release instead of breaking updates). `appcast.sh` writes the one-item appcast of a release.
 
 ## Build
 

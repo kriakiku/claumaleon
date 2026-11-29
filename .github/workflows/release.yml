@@ -130,6 +130,10 @@ jobs:
           bash apps/menubar/appcast.sh dist/Claumaleon.dmg "$VERSION" "$build" "$url" "$page" \
             "$RUNNER_TEMP/notes.html" > dist/appcast.xml
           xmllint --noout dist/appcast.xml
+          # Sparkle silently rejects an update signed with any key but SUPublicEDKey, so a wrong
+          # secret must fail here rather than strand every install on this version.
+          signature=$(xmllint --xpath 'string(//*[local-name()="enclosure"]/@*[local-name()="edSignature"])' dist/appcast.xml)
+          bash apps/menubar/sparkle.sh verify dist/Claumaleon.dmg "$signature"
 
       - name: Publish
         run: |

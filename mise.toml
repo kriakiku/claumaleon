@@ -44,4 +44,4 @@ run = "bash apps/menubar/bundle.sh"
 
 [tasks.sparkle-key]
 description = "The update signing key: prints the public key (creating the pair in the login Keychain); `-- export-key | gh secret set SPARKLE_ED_PRIVATE_KEY` feeds CI"
-run = 'bash apps/menubar/sparkle.sh "${@:-public-key}"'
+run = "bash apps/menubar/sparkle.sh"
