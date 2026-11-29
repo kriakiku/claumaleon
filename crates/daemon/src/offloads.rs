@@ -29,6 +29,10 @@ pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the agent may work on one task.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(240);
 
+/// How long the agent may work on a read-only subagent's task: searching takes longer, and
+/// with the approval it stays within the ten minutes Claude Code waits for a response.
+pub const EXPLORE_TIMEOUT: Duration = Duration::from_secs(420);
+
 /// Tasks the agent works on at once; more wait for a turn.
 pub const MAX_RUNNING: usize = 2;
 
@@ -166,6 +170,7 @@ fn wants(settings: &Antigravity, kind: TaskKind) -> bool {
     match kind {
         TaskKind::Compact => settings.compact,
         TaskKind::Advisor => settings.advisor,
+        TaskKind::Subagent => settings.explore,
         _ => false,
     }
 }
@@ -399,6 +404,13 @@ impl Offloader for Offloads {
         if !wants(&settings, job.kind) {
             return None;
         }
+        // A read-only subagent always reads the project; without a readable one it stays.
+        let explore = job.kind == TaskKind::Subagent;
+        let explore_dir = if explore {
+            Some(job.project.as_deref().and_then(project_dir)?)
+        } else {
+            None
+        };
         let (id, waiter) = self.admit(&job, settings.auto_approve);
         self.save();
         if let Some(rx) = waiter {
@@ -428,18 +440,26 @@ impl Offloader for Offloads {
         let started = Instant::now();
         let task = match job.kind {
             TaskKind::Advisor => settings.advisor_task(),
+            TaskKind::Subagent => settings.explore_task(),
             _ => settings.compact_task(),
         };
-        let project = settings
-            .project_files
-            .then(|| job.project.as_deref().and_then(project_dir))
-            .flatten();
+        let project = explore_dir.or_else(|| {
+            settings
+                .project_files
+                .then(|| job.project.as_deref().and_then(project_dir))
+                .flatten()
+        });
+        let timeout = if explore {
+            EXPLORE_TIMEOUT
+        } else {
+            RUN_TIMEOUT
+        };
         if let Some(dir) = &project {
             let dir = dir.to_string_lossy().into_owned();
             self.update(id, |e| e.files = Some(dir));
         }
         let run = tokio::time::timeout(
-            RUN_TIMEOUT,
+            timeout,
             self.inner
                 .agent
                 .run(&job.prompt, &task, project.as_deref(), &settings),
@@ -448,10 +468,7 @@ impl Offloader for Offloads {
             Ok(Ok(a)) if !a.text.trim().is_empty() => Ok(a),
             Ok(Ok(_)) => Err("the agent answered nothing".to_owned()),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err(format!(
-                "no answer within {} seconds",
-                RUN_TIMEOUT.as_secs()
-            )),
+            Err(_) => Err(format!("no answer within {} seconds", timeout.as_secs())),
         };
         let duration_ms = millis(started.elapsed());
         match outcome {
@@ -580,6 +597,41 @@ mod tests {
             "advisor is off"
         );
         assert_eq!(o.report().entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_only_subagents_always_read_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().to_string_lossy().into_owned();
+        let explore = |project: Option<&str>| OffloadJob {
+            project: project.map(str::to_owned),
+            ..job(TaskKind::Subagent)
+        };
+        let o = offloads("compact = true\nauto_approve = true", Ok("Found it."));
+        assert!(
+            o.offload(explore(Some(&project))).await.is_none(),
+            "explore is off"
+        );
+
+        let o = offloads("explore = true\nauto_approve = true", Ok("Found it."));
+        let a = o.offload(explore(Some(&project))).await.unwrap();
+        assert_eq!(a.text, "Found it.");
+        let e = &o.report().entries[0];
+        let canonical = dir.path().canonicalize().unwrap();
+        assert_eq!(
+            e.files.as_deref(),
+            canonical.to_str(),
+            "without project_files"
+        );
+        assert_eq!(e.agent_model.as_deref(), Some("gemini-neon-latest-high"));
+        assert_eq!(e.kind, TaskKind::Subagent);
+
+        assert!(o.offload(explore(None)).await.is_none(), "no project");
+        assert!(
+            o.offload(explore(Some("/"))).await.is_none(),
+            "not the root"
+        );
+        assert_eq!(o.report().entries.len(), 1, "no entry for those");
     }
 
     #[tokio::test]

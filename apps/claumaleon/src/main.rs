@@ -6,6 +6,7 @@
 
 mod agent;
 mod client;
+mod limits;
 mod paths;
 mod run;
 
@@ -61,7 +62,8 @@ enum Command {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
-    /// Hand Claude Code's compaction and advisor requests to Antigravity (`agy acp`), and
+    /// Hand Claude Code's compaction, advisor and read-only subagent requests to Antigravity
+    /// (`agy acp`), and
     /// approve or refuse them; without a subcommand, the settings and the history.
     Antigravity(AntigravityArgs),
     /// Token usage and estimated cost by provider, model, kind of task and chat.
@@ -81,40 +83,55 @@ struct AntigravityArgs {
     all: bool,
 }
 
+/// The options of `antigravity set`.
+#[derive(Args)]
+struct AntigravitySet {
+    /// Hand compaction over: `on` or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    compact: Option<String>,
+    /// Hand advisor consultations over: `on` or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    advisor: Option<String>,
+    /// Hand read-only subagents (Explore, Plan) over; they always read the project's
+    /// files: `on` or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    explore: Option<String>,
+    /// Run handed-over requests without asking: `on` or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    auto_approve: Option<String>,
+    /// Sign in with the stored Gemini API key (`on`) or the Google account (`off`).
+    #[arg(long, value_parser = ["on", "off"])]
+    api_key: Option<String>,
+    /// Let Antigravity read (only read) the project's files: `on` or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    project_files: Option<String>,
+    /// The model for compaction (see `probe --all`), or a `…-latest` alias such as
+    /// `gemini-neon-latest`; `default` for gemini-neon-latest.
+    #[arg(long)]
+    compact_model: Option<String>,
+    /// The thinking level for compaction; `default` for low.
+    #[arg(long)]
+    compact_thinking: Option<String>,
+    /// The model for advisor consultations, or an alias such as `claude-opus-latest`;
+    /// `default` for gemini-neon-latest.
+    #[arg(long)]
+    advisor_model: Option<String>,
+    /// The thinking level for advisor consultations; `default` for high.
+    #[arg(long)]
+    advisor_thinking: Option<String>,
+    /// The model for read-only subagents, or an alias such as `gemini-carbon-latest`;
+    /// `default` for gemini-neon-latest.
+    #[arg(long)]
+    explore_model: Option<String>,
+    /// The thinking level for read-only subagents; `default` for high.
+    #[arg(long)]
+    explore_thinking: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum AntigravityCommand {
     /// Change what is handed over; options left out keep their value.
-    Set {
-        /// Hand compaction over: `on` or `off`.
-        #[arg(long, value_parser = ["on", "off"])]
-        compact: Option<String>,
-        /// Hand advisor consultations over: `on` or `off`.
-        #[arg(long, value_parser = ["on", "off"])]
-        advisor: Option<String>,
-        /// Run handed-over requests without asking: `on` or `off`.
-        #[arg(long, value_parser = ["on", "off"])]
-        auto_approve: Option<String>,
-        /// Sign in with the stored Gemini API key (`on`) or the Google account (`off`).
-        #[arg(long, value_parser = ["on", "off"])]
-        api_key: Option<String>,
-        /// Let Antigravity read (only read) the project's files: `on` or `off`.
-        #[arg(long, value_parser = ["on", "off"])]
-        project_files: Option<String>,
-        /// The model for compaction (see `probe --all`), or a `…-latest` alias such as
-        /// `gemini-neon-latest`; `default` for gemini-neon-latest.
-        #[arg(long)]
-        compact_model: Option<String>,
-        /// The thinking level for compaction; `default` for low.
-        #[arg(long)]
-        compact_thinking: Option<String>,
-        /// The model for advisor consultations, or an alias such as `claude-opus-latest`;
-        /// `default` for gemini-neon-latest.
-        #[arg(long)]
-        advisor_model: Option<String>,
-        /// The thinking level for advisor consultations; `default` for high.
-        #[arg(long)]
-        advisor_thinking: Option<String>,
-    },
+    Set(Box<AntigravitySet>),
     /// Let a waiting request go to Antigravity.
     Approve {
         /// The entry's number.

@@ -336,6 +336,10 @@ pub struct Antigravity {
     pub compact: bool,
     /// Consultations of the advisor tool (emulated for the subscription too).
     pub advisor: bool,
+    /// Claude Code's read-only subagents (Explore, Plan): the agent reads the project itself
+    /// and its report becomes the subagent's answer. Always with the project's files, never
+    /// changing them.
+    pub explore: bool,
     /// Run handed-over requests without asking.
     pub auto_approve: bool,
     /// Sign the agent in with the stored Gemini API key instead of the Google account it is
@@ -357,6 +361,12 @@ pub struct Antigravity {
     /// The thinking level for advisor consultations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advisor_thought_level: Option<String>,
+    /// The model for read-only subagents; [`DEFAULT_EXPLORE`] when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explore_model: Option<String>,
+    /// The thinking level for read-only subagents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explore_thought_level: Option<String>,
     /// Read for configurations written by 0.1.1 (one model for both tasks), then folded into
     /// the per-task settings by [`Config::parse`]; never written.
     #[serde(skip_serializing)]
@@ -381,6 +391,10 @@ pub const DEFAULT_COMPACT: (&str, &str) = ("gemini-neon-latest", "low");
 
 /// Advisor consultations' default: the latest Gemini Neon, thinking hard.
 pub const DEFAULT_ADVISOR: (&str, &str) = ("gemini-neon-latest", "high");
+
+/// Read-only subagents' default: the latest Gemini Neon, thinking hard (it searches the code
+/// on its own and its report is all Claude Code gets).
+pub const DEFAULT_EXPLORE: (&str, &str) = ("gemini-neon-latest", "high");
 
 fn task(model: &Option<String>, level: &Option<String>, default: (&str, &str)) -> TaskModel {
     TaskModel {
@@ -410,6 +424,15 @@ impl Antigravity {
             &self.advisor_model,
             &self.advisor_thought_level,
             DEFAULT_ADVISOR,
+        )
+    }
+
+    /// The model and thinking level for read-only subagents.
+    pub fn explore_task(&self) -> TaskModel {
+        task(
+            &self.explore_model,
+            &self.explore_thought_level,
+            DEFAULT_EXPLORE,
         )
     }
 
@@ -494,6 +517,8 @@ impl Config {
             &a.compact_thought_level,
             &a.advisor_model,
             &a.advisor_thought_level,
+            &a.explore_model,
+            &a.explore_thought_level,
             &a.model,
             &a.thought_level,
         ]
@@ -598,6 +623,14 @@ auth = "x-api-key"
         );
         assert_eq!(c.antigravity.advisor_task().model, "claude-opus-latest");
         assert_eq!(c.antigravity.advisor_task().thought_level, "high");
+        assert!(!c.antigravity.explore);
+        assert_eq!(
+            c.antigravity.explore_task(),
+            TaskModel {
+                model: "gemini-neon-latest".into(),
+                thought_level: "high".into()
+            }
+        );
         assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
 
         // 0.1.1 wrote one model for both tasks.

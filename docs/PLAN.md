@@ -13,6 +13,7 @@
 - CI, tag-driven releases on GitHub, updates through Sparkle.
 - The dotfiles mitmproxy setup (`claude-mode`, `claude-proxy` LaunchAgent) removed; claumaleon replaces it.
 - Compaction and advisor consultations handed to Antigravity (`agy acp`), with approval, auto-approve and a history in the app.
+- Explore and Plan subagents handed to Antigravity; the Claude subscription's and Antigravity's limits in the app, menu and CLI.
 
 ## Stage 2: models
 
@@ -24,7 +25,7 @@
 
 - Last error kind per provider in the status.
 - Debug dump with credentials redacted, switched on from the UI.
-- Developer ID signing and notarization for releases (the workflow is ready; it needs the certificate secrets), so the Keychain never prompts after updates.
+- Developer ID signing and notarization for releases (the workflow is ready; it needs the certificate secrets), so Gatekeeper opens the app without *Open Anyway*.
 
 ## Open ideas
 

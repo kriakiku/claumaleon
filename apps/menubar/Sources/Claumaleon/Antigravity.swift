@@ -1,4 +1,5 @@
-// Handing Claude Code's compaction and advisor requests to Antigravity (`agy acp`): the
+// Handing Claude Code's compaction, advisor and read-only subagent requests to Antigravity
+// (`agy acp`): the
 // settings, the history of what went there, and approving or refusing what waits.
 
 import SwiftUI
@@ -7,6 +8,8 @@ import SwiftUI
 struct AntigravitySettings: Codable, Hashable, Sendable {
     var compact = false
     var advisor = false
+    /// Read-only subagents (Explore, Plan); they always read the project's files.
+    var explore = false
     var autoApprove = false
     /// Sign in with the stored Gemini API key instead of the Google account.
     var apiKey = false
@@ -18,13 +21,16 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
     var compactThoughtLevel: String?
     var advisorModel: String?
     var advisorThoughtLevel: String?
+    var exploreModel: String?
+    var exploreThoughtLevel: String?
 
-    /// crates/route `DEFAULT_COMPACT` / `DEFAULT_ADVISOR`.
+    /// crates/route `DEFAULT_COMPACT` / `DEFAULT_ADVISOR` / `DEFAULT_EXPLORE`.
     static let defaultCompact = (model: "gemini-neon-latest", level: "low")
     static let defaultAdvisor = (model: "gemini-neon-latest", level: "high")
+    static let defaultExplore = (model: "gemini-neon-latest", level: "high")
 
     enum CodingKeys: String, CodingKey {
-        case compact, advisor
+        case compact, advisor, explore
         case autoApprove = "auto_approve"
         case apiKey = "api_key"
         case projectFiles = "project_files"
@@ -32,6 +38,8 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         case compactThoughtLevel = "compact_thought_level"
         case advisorModel = "advisor_model"
         case advisorThoughtLevel = "advisor_thought_level"
+        case exploreModel = "explore_model"
+        case exploreThoughtLevel = "explore_thought_level"
     }
 
     init() {}
@@ -40,6 +48,7 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         compact = try c.decodeIfPresent(Bool.self, forKey: .compact) ?? false
         advisor = try c.decodeIfPresent(Bool.self, forKey: .advisor) ?? false
+        explore = try c.decodeIfPresent(Bool.self, forKey: .explore) ?? false
         autoApprove = try c.decodeIfPresent(Bool.self, forKey: .autoApprove) ?? false
         apiKey = try c.decodeIfPresent(Bool.self, forKey: .apiKey) ?? false
         projectFiles = try c.decodeIfPresent(Bool.self, forKey: .projectFiles) ?? false
@@ -47,22 +56,27 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         compactThoughtLevel = try c.decodeIfPresent(String.self, forKey: .compactThoughtLevel)
         advisorModel = try c.decodeIfPresent(String.self, forKey: .advisorModel)
         advisorThoughtLevel = try c.decodeIfPresent(String.self, forKey: .advisorThoughtLevel)
+        exploreModel = try c.decodeIfPresent(String.self, forKey: .exploreModel)
+        exploreThoughtLevel = try c.decodeIfPresent(String.self, forKey: .exploreThoughtLevel)
     }
 
     var json: [String: Any] {
         var out: [String: Any] = [
-            "compact": compact, "advisor": advisor, "auto_approve": autoApprove, "api_key": apiKey,
+            "compact": compact, "advisor": advisor, "explore": explore, "auto_approve": autoApprove,
+            "api_key": apiKey,
             "project_files": projectFiles,
         ]
         if let compactModel { out["compact_model"] = compactModel }
         if let compactThoughtLevel { out["compact_thought_level"] = compactThoughtLevel }
         if let advisorModel { out["advisor_model"] = advisorModel }
         if let advisorThoughtLevel { out["advisor_thought_level"] = advisorThoughtLevel }
+        if let exploreModel { out["explore_model"] = exploreModel }
+        if let exploreThoughtLevel { out["explore_thought_level"] = exploreThoughtLevel }
         return out
     }
 
     /// Whether anything is handed over.
-    var on: Bool { compact || advisor }
+    var on: Bool { compact || advisor || explore }
 }
 
 struct OffloadTokens: Decodable, Hashable, Sendable {
@@ -87,7 +101,7 @@ struct OffloadTokens: Decodable, Hashable, Sendable {
 struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
     let id: Int64
     let atMs: Int64
-    /// `compact` or `advisor`.
+    /// `compact`, `advisor` or `subagent`.
     let kind: String
     let session: String?
     let project: String?
@@ -270,6 +284,8 @@ struct AntigravityTab: View {
                     .help("Claude Code's /compact and auto-compaction are summarized by Antigravity instead of Claude")
                 Toggle("Hand advisor consultations to Antigravity", isOn: binding(\.advisor))
                     .help("The advisor tool is answered by Antigravity; on the subscription the proxy emulates the tool for this")
+                Toggle("Hand Explore and Plan subagents to Antigravity", isOn: binding(\.explore))
+                    .help("Claude Code's read-only subagents are done by Antigravity: it searches and reads the project's files itself (always, whatever the setting below; never changing them) and its report is the subagent's answer")
                 Toggle("Approve automatically", isOn: binding(\.autoApprove))
                     .help("Without it, every request waits up to 2 minutes for your approval in the menu")
                 Toggle("Let Antigravity read the project's files", isOn: binding(\.projectFiles))
@@ -293,6 +309,10 @@ struct AntigravityTab: View {
                 taskPickers(
                     "Advisor", model: \.advisorModel, level: \.advisorThoughtLevel,
                     defaults: AntigravitySettings.defaultAdvisor
+                )
+                taskPickers(
+                    "Explore", model: \.exploreModel, level: \.exploreThoughtLevel,
+                    defaults: AntigravitySettings.defaultExplore
                 )
                 HStack(spacing: 6) {
                     Spacer()
@@ -382,8 +402,8 @@ struct AntigravityTab: View {
                 "Nothing sent yet",
                 systemImage: "tray",
                 description: Text(settings.on
-                    ? "Compaction and advisor requests will appear here."
-                    : "Turn on compaction or the advisor above.")
+                    ? "Compaction, advisor and subagent requests will appear here."
+                    : "Turn on compaction, the advisor or subagents above.")
             )
             .frame(maxHeight: .infinity)
         } else {

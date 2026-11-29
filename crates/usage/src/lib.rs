@@ -6,16 +6,21 @@
 //! chat and hour, priced with Anthropic's list prices ([`cost`]) scaled by each provider's
 //! price percentage. No I/O, no clock: times come from the caller.
 
+mod limits;
 mod price;
 mod report;
 mod request;
 mod scan;
 
+pub use limits::{
+    ALL_MODELS, Limit, Limits, MAX_GROUP, MAX_LIMITS, MAX_LIMITS_BYTES, Quota, Window,
+    antigravity_limits, claude_limits_from_headers, claude_limits_from_usage, time_ms,
+};
 pub use price::{Rate, cost, rate};
 pub use report::{
     Bucket, Group, MAX_RECENT, MAX_SESSIONS, Recent, Report, Row, SessionGroup, report,
 };
-pub use request::{MAX_PROJECT, MAX_SESSION, RequestInfo, TaskKind, describe};
+pub use request::{MAX_AGENT, MAX_PROJECT, MAX_SESSION, RequestInfo, TaskKind, describe};
 pub use scan::{MAX_JSON_BYTES, Scanned, Scanner};
 
 use serde::{Deserialize, Serialize};

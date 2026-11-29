@@ -8,7 +8,7 @@ use claumaleon_control::{
     decode_response, encode_request,
 };
 use claumaleon_route::{ModelPattern, Provider, ProviderId, Route, Target};
-use claumaleon_usage::{Group, Report, Row};
+use claumaleon_usage::{Group, Limits, Quota, Report, Row, Window};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use zeroize::Zeroizing;
@@ -247,7 +247,46 @@ fn groups(title: &str, gs: &[Group]) {
     }
 }
 
+fn until(ms: u64, now_ms: u64) -> String {
+    let mins = ms.saturating_sub(now_ms) / 60_000;
+    match mins {
+        0..60 => format!("{mins}m"),
+        60..1440 => format!("{}h {}m", mins / 60, mins % 60),
+        _ => format!("{}d {}h", mins / 1440, mins % 1440 / 60),
+    }
+}
+
+fn quota(name: &str, q: &Quota, now_ms: u64) {
+    println!("{name}:");
+    for l in &q.limits {
+        let window = match l.window {
+            Window::FiveHours => "5 h",
+            Window::Week => "week",
+        };
+        let left = (100.0 - l.used * 100.0).max(0.0);
+        let resets = l
+            .resets_at_ms
+            .map(|t| format!(", resets in {}", until(t, now_ms)))
+            .unwrap_or_default();
+        println!("  {:<28} {window:<5} {left:>5.1}% left{resets}", l.group);
+    }
+    if let Some(e) = &q.error {
+        println!("  ({e})");
+    } else if q.limits.is_empty() {
+        println!("  (not read yet)");
+    }
+}
+
+fn print_limits(l: &Limits) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    quota("Claude subscription limits", &l.claude, now_ms);
+    quota("Antigravity limits", &l.antigravity, now_ms);
+}
+
 fn print_usage(r: &Report, hours: u64) {
+    print_limits(&r.limits);
     println!("last {hours} h (estimated at API list prices):");
     row("total", &r.totals);
     groups("by provider", &r.by_target);
@@ -270,9 +309,10 @@ fn on(b: bool) -> &'static str {
 fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
     let a = &s.antigravity;
     println!(
-        "compact: {}  advisor: {}  auto-approve: {}",
+        "compact: {}  advisor: {}  explore: {}  auto-approve: {}",
         on(a.compact),
         on(a.advisor),
+        on(a.explore),
         on(a.auto_approve)
     );
     println!(
@@ -310,6 +350,10 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
     );
     println!("compact: {}", shown(a.compact_task()));
     println!("advisor: {}", shown(a.advisor_task()));
+    println!(
+        "explore: {} (reads the project's files)",
+        shown(a.explore_task())
+    );
     if let Some(g) = &r.agent {
         match &g.error {
             Some(e) => println!("agent:   {e}"),
@@ -391,21 +435,26 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
     use crate::AntigravityCommand as C;
     let report = match args.command {
         None => antigravity_call(paths, &Request::Antigravity).await?,
-        Some(C::Set {
-            compact,
-            advisor,
-            auto_approve,
-            api_key,
-            project_files,
-            compact_model,
-            compact_thinking,
-            advisor_model,
-            advisor_thinking,
-        }) => {
+        Some(C::Set(set)) => {
+            let crate::AntigravitySet {
+                compact,
+                advisor,
+                auto_approve,
+                api_key,
+                project_files,
+                compact_model,
+                compact_thinking,
+                advisor_model,
+                advisor_thinking,
+                explore,
+                explore_model,
+                explore_thinking,
+            } = *set;
             let a = call(paths, &Request::Status).await?.antigravity;
             let settings = claumaleon_route::Antigravity {
                 compact: switch_flag(compact, a.compact),
                 advisor: switch_flag(advisor, a.advisor),
+                explore: switch_flag(explore, a.explore),
                 auto_approve: switch_flag(auto_approve, a.auto_approve),
                 api_key: switch_flag(api_key, a.api_key),
                 project_files: switch_flag(project_files, a.project_files),
@@ -413,6 +462,8 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 compact_thought_level: choice(compact_thinking, a.compact_thought_level),
                 advisor_model: choice(advisor_model, a.advisor_model),
                 advisor_thought_level: choice(advisor_thinking, a.advisor_thought_level),
+                explore_model: choice(explore_model, a.explore_model),
+                explore_thought_level: choice(explore_thinking, a.explore_thought_level),
                 ..Default::default()
             };
             call(paths, &Request::SetAntigravity { settings }).await?;

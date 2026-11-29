@@ -44,7 +44,15 @@ pub struct RequestInfo {
     pub stream: bool,
     /// Whether it uses a Message Thread, so it may carry only the latest messages.
     pub threaded: bool,
+    /// The subagent the request is for, as the `x-claude-code-agent-type` header names it.
+    pub agent: Option<String>,
+    /// Whether it starts one of Claude Code's read-only subagents (Explore, Plan), see
+    /// `claumaleon_route::offload::is_read_only_start`.
+    pub read_only_start: bool,
 }
+
+/// The longest subagent name kept.
+pub const MAX_AGENT: usize = 64;
 
 /// Reads a Messages request: the session from the `x-claude-code-session-id` header or
 /// `metadata.user_id` (either `…_session_<id>` or a JSON object with `session_id`), the
@@ -63,6 +71,16 @@ pub fn describe(headers: &HeaderMap, body: &[u8]) -> RequestInfo {
                 .and_then(session_of)
         })
         .filter(|s| valid_session(s));
+    let agent = headers
+        .get(claumaleon_route::offload::AGENT_TYPE_HEADER)
+        .and_then(|h| h.to_str().ok())
+        .filter(|a| {
+            !a.is_empty()
+                && a.len() <= MAX_AGENT
+                && a.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+        })
+        .map(str::to_owned);
     let system = system_text(v.get("system"));
     let has_tools = v
         .get("tools")
@@ -74,7 +92,7 @@ pub fn describe(headers: &HeaderMap, body: &[u8]) -> RequestInfo {
     } else if !has_tools && !threaded {
         // A thread's continuation leaves the tools out: Anthropic kept them.
         TaskKind::Utility
-    } else if is_subagent(&system) {
+    } else if agent.is_some() || is_subagent(&system) {
         TaskKind::Subagent
     } else {
         TaskKind::Main
@@ -89,6 +107,8 @@ pub fn describe(headers: &HeaderMap, body: &[u8]) -> RequestInfo {
         kind,
         stream: v.get("stream").and_then(Value::as_bool) == Some(true),
         threaded,
+        read_only_start: claumaleon_route::offload::is_read_only_start(agent.as_deref(), &v),
+        agent,
     }
 }
 
@@ -181,6 +201,8 @@ mod tests {
                 kind: TaskKind::Main,
                 stream: true,
                 threaded: false,
+                agent: None,
+                read_only_start: false,
             }
         );
     }
@@ -206,6 +228,26 @@ mod tests {
         }));
         assert!(continued.threaded);
         assert_eq!(continued.kind, TaskKind::Main, "not a background call");
+    }
+    #[test]
+    fn read_only_subagents() {
+        let body = json!({
+            "system": [{"type": "text", "text": "You are a helpful agent."}],
+            "tools": [{"name": "Read"}],
+            "messages": [{"role": "user", "content": "find the parser"}],
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-agent-type", "Explore".parse().unwrap());
+        let i = describe(&headers, &serde_json::to_vec(&body).unwrap());
+        assert_eq!(i.agent.as_deref(), Some("Explore"));
+        assert_eq!(i.kind, TaskKind::Subagent);
+        assert!(i.read_only_start);
+        headers.insert("x-claude-code-agent-type", "bad name".parse().unwrap());
+        let i = describe(&headers, &serde_json::to_vec(&body).unwrap());
+        assert_eq!(
+            (i.agent, i.kind, i.read_only_start),
+            (None, TaskKind::Main, false)
+        );
     }
 
     #[test]

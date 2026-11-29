@@ -9,7 +9,8 @@ pub const OFFLOAD_TARGET: &str = "antigravity";
 /// A task for the agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffloadJob {
-    /// [`TaskKind::Compact`] or [`TaskKind::Advisor`].
+    /// [`TaskKind::Compact`], [`TaskKind::Advisor`] or [`TaskKind::Subagent`] (a read-only
+    /// subagent, which always reads the project).
     pub kind: TaskKind,
     /// Claude Code's session.
     pub session: Option<String>,

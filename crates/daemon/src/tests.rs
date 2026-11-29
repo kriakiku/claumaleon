@@ -3,7 +3,7 @@ use std::os::unix::fs::MetadataExt;
 use claumaleon_control::{ApiKey, ErrorCode, decode_response, encode_request};
 use claumaleon_route::{AdvisorMode, AuthScheme, ModelPattern, Provider, Route};
 use claumaleon_secrets_memory::MemoryStore;
-use claumaleon_usage::{TaskKind, Tokens};
+use claumaleon_usage::{Limit, TaskKind, Tokens};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::*;
@@ -48,12 +48,25 @@ impl Fixture {
     }
 }
 
+struct NoLimits;
+
+#[async_trait::async_trait]
+impl LimitReader for NoLimits {
+    async fn claude(&self, _: Secret) -> Result<Vec<Limit>, String> {
+        Err("no network in tests".into())
+    }
+    async fn antigravity(&self) -> Result<Vec<Limit>, String> {
+        Err("no agy in tests".into())
+    }
+}
+
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let secrets = Arc::new(MemoryStore::new());
     let store: Arc<dyn SecretStore> = secrets.clone();
     let routing = Arc::new(Routing::new(Config::default()));
     let offloads = Offloads::memory(routing.clone(), Arc::new(NoAgent));
+    let quotas = Quotas::new(routing.clone(), Arc::new(NoLimits));
     let daemon = Arc::new(Daemon::new(
         routing,
         store,
@@ -65,6 +78,7 @@ fn fixture() -> Fixture {
         },
         UsageLog::memory(),
         offloads,
+        quotas,
     ));
     Fixture {
         daemon,
@@ -409,6 +423,12 @@ async fn reports_usage_priced_per_provider() {
         report.totals.cost
     );
     assert_eq!(report.by_target.len(), 2);
+    // The limits come along; here nothing can read them.
+    assert!(report.limits.claude.error.is_some());
+    assert_eq!(
+        report.limits.antigravity.error.as_deref(),
+        Some("no agy in tests")
+    );
 }
 
 #[tokio::test]

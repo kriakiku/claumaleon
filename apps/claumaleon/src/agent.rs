@@ -51,7 +51,7 @@ fn is_executable(p: &Path) -> bool {
 }
 
 /// The `agy` executable: `CLAUMALEON_AGY`, the known places, `~/.local/bin`, then `PATH`.
-fn find_agy() -> Option<PathBuf> {
+pub(crate) fn find_agy() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("CLAUMALEON_AGY") {
         return Some(PathBuf::from(p)).filter(|p| is_executable(p));
     }

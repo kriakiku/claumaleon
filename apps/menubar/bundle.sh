@@ -3,7 +3,11 @@
 # apps/menubar/build/Claumaleon.dmg. `bundle.sh --no-dmg` skips the disk image.
 #
 # Environment:
-#   CLAUMALEON_SIGN     a Developer ID Application identity; ad hoc when unset
+#   CLAUMALEON_SIGN     the signing identity; ad hoc when unset. A "Developer ID Application"
+#                       identity also gets the hardened runtime and a timestamp (notarization
+#                       needs both); any other (the self-signed release certificate) signs
+#                       without them: the hardened runtime would refuse to load Sparkle, whose
+#                       signature carries no Team ID.
 #   CLAUMALEON_BUILD    CFBundleVersion (Sparkle compares it); default: the commit count
 # The version (CFBundleShortVersionString) is the workspace version of Cargo.toml.
 set -euo pipefail
@@ -41,7 +45,9 @@ plutil -lint "$app/Contents/Info.plist" "$app/Contents/Library/LaunchAgents/"*.p
 
 # Inside out: Sparkle's helpers, the framework, the daemon, then the app.
 sign=(codesign --force --timestamp=none --sign "$identity")
-[ "$identity" != - ] && sign=(codesign --force --timestamp --options runtime --sign "$identity")
+case "$identity" in
+"Developer ID Application"*) sign=(codesign --force --timestamp --options runtime --sign "$identity") ;;
+esac
 sparkle="$app/Contents/Frameworks/Sparkle.framework"
 "${sign[@]}" "$sparkle/Versions/B/XPCServices/Installer.xpc"
 "${sign[@]}" --preserve-metadata=entitlements "$sparkle/Versions/B/XPCServices/Downloader.xpc"
@@ -60,5 +66,9 @@ ditto "$app" "$stage/Claumaleon.app"
 ln -s /Applications "$stage/Applications"
 rm -f build/Claumaleon.dmg
 hdiutil create -quiet -volname Claumaleon -srcfolder "$stage" -fs HFS+ -format UDZO build/Claumaleon.dmg
-[ "$identity" != - ] && codesign --force --timestamp --sign "$identity" build/Claumaleon.dmg
+case "$identity" in
+-) ;;
+"Developer ID Application"*) codesign --force --timestamp --sign "$identity" build/Claumaleon.dmg ;;
+*) codesign --force --timestamp=none --sign "$identity" build/Claumaleon.dmg ;;
+esac
 echo "built $PWD/build/Claumaleon.dmg"

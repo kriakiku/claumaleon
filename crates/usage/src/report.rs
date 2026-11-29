@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Record, TaskKind, Tokens, cost};
+use crate::{Limits, Record, TaskKind, Tokens, cost};
 
 /// The most recent requests a report lists.
 pub const MAX_RECENT: usize = 100;
@@ -144,6 +144,9 @@ pub struct Report {
     pub hourly: Vec<Bucket>,
     /// The latest requests, newest first, at most [`MAX_RECENT`].
     pub recent: Vec<Recent>,
+    /// The subscriptions' limits now (not of the period); filled in by the daemon.
+    #[serde(default)]
+    pub limits: Limits,
 }
 
 fn sorted(map: BTreeMap<String, Row>) -> Vec<Group> {

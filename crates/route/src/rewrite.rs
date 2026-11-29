@@ -62,17 +62,23 @@ pub enum Credential {
     Other,
 }
 
+/// The subscription's OAuth token from the first `Authorization: Bearer` header that carries
+/// one.
+pub fn subscription_token(headers: &HeaderMap) -> Option<&str> {
+    headers.get_all(header::AUTHORIZATION).iter().find_map(|v| {
+        let v = v.to_str().ok()?;
+        let token = v
+            .get(..7)
+            .filter(|s| s.eq_ignore_ascii_case("bearer "))
+            .map(|_| v[7..].trim())?;
+        token.starts_with(OAUTH_TOKEN_PREFIX).then_some(token)
+    })
+}
+
 /// Classifies the request's credential: [`Credential::Subscription`] when any `Authorization`
 /// header carries a bearer token with the subscription's prefix.
 pub fn credential(headers: &HeaderMap) -> Credential {
-    let subscription = headers.get_all(header::AUTHORIZATION).iter().any(|v| {
-        v.to_str().ok().is_some_and(|v| {
-            v.get(..7)
-                .is_some_and(|s| s.eq_ignore_ascii_case("bearer "))
-                && v[7..].trim_start().starts_with(OAUTH_TOKEN_PREFIX)
-        })
-    });
-    if subscription {
+    if subscription_token(headers).is_some() {
         Credential::Subscription
     } else {
         Credential::Other
@@ -472,6 +478,7 @@ mod tests {
             HeaderValue::from_static("bearer  sk-ant-oat9"),
         );
         assert_eq!(credential(&h), Credential::Subscription);
+        assert_eq!(subscription_token(&h), Some("sk-ant-oat9"));
         h.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer sk-ant-api03"),

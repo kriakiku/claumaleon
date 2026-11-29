@@ -42,6 +42,68 @@ const ADVISOR_FILES: &str = "Your working directory is the project's checkout: r
 executor's plan against the project's rules. Only read: never change files or run commands, \
 that is refused.";
 
+/// Claude Code's read-only subagents, as its `x-claude-code-agent-type` header names them.
+pub const READ_ONLY_AGENTS: &[&str] = &["Explore", "Plan"];
+
+/// The header naming the subagent a request is for.
+pub const AGENT_TYPE_HEADER: &str = "x-claude-code-agent-type";
+
+/// The line the system prompts of Claude Code's read-only subagents carry.
+pub const READ_ONLY_MARKER: &str = "=== CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===";
+
+/// The longest transcript in an exploration prompt, in bytes (a task and its context).
+pub const MAX_EXPLORE_TRANSCRIPT_BYTES: usize = 400 * 1024;
+
+const EXPLORE_PREAMBLE: &str = "You are standing in for a read-only subagent of an AI coding \
+agent (Claude Code). Its system prompt, its tools and its task follow. Do the task yourself: \
+your working directory is the project's checkout, so search and read its files with your own \
+tools (the tool names in the transcript are Claude Code's; use yours). Never change files or \
+run commands: that is refused. When you are done, answer with the final report only, in the \
+form the system prompt and the task ask for: it goes back word for word to the agent that \
+started the subagent, which cannot ask you anything. Name files with paths relative to the \
+working directory and line numbers where they help.";
+
+/// Whether a Messages request (parsed) starts one of Claude Code's read-only subagents
+/// (Explore, Plan): `agent` (the [`AGENT_TYPE_HEADER`]) is one of [`READ_ONLY_AGENTS`], or,
+/// without the header, the system prompt carries [`READ_ONLY_MARKER`]; and the request is the
+/// subagent's first: no assistant message yet. Later turns (after a declined hand-over) are not.
+pub fn is_read_only_start(agent: Option<&str>, request: &Value) -> bool {
+    let read_only = match agent {
+        Some(a) => READ_ONLY_AGENTS.contains(&a),
+        None => system_text(request.get("system")).contains(READ_ONLY_MARKER),
+    };
+    let role = |m: &Value| m.get("role").and_then(Value::as_str).map(str::to_owned);
+    let first = request
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|m| {
+            m.last().and_then(role).as_deref() == Some("user")
+                && !m.iter().any(|m| role(m).as_deref() == Some("assistant"))
+        });
+    read_only && first
+}
+
+fn system_text(system: Option<&Value>) -> String {
+    match system {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The prompt that has the agent do the read-only subagent's task in `body` itself.
+pub fn explore_prompt(body: &[u8]) -> Result<String, RouteError> {
+    let map = object(body)?;
+    Ok(format!(
+        "{EXPLORE_PREAMBLE}\n\n{}\n\nDo the subagent's task now and answer with its final report.",
+        transcript(&map, &[], MAX_EXPLORE_TRANSCRIPT_BYTES)
+    ))
+}
+
 /// Whether a Messages request (parsed) is Claude Code compacting its conversation: its last
 /// message is the user's and carries [`COMPACT_MARKER`].
 pub fn is_compact(request: &Value) -> bool {
@@ -138,13 +200,33 @@ pub fn message(id: &str, model: &str, text: &str, usage: AnswerUsage) -> Value {
 
 /// The same message as the event stream of a streaming response.
 pub fn message_events(id: &str, model: &str, text: &str, usage: AnswerUsage) -> Vec<u8> {
+    let mut out = message_start_event(id, model, usage);
+    out.extend(message_rest_events(text, usage));
+    out
+}
+
+/// The `message_start` event that opens [`message_events`]: sent first when the answer is
+/// late, with `usage` as known then (zero), so Claude Code sees the response begin.
+pub fn message_start_event(id: &str, model: &str, usage: AnswerUsage) -> Vec<u8> {
     let mut start_usage = usage.json();
     start_usage["output_tokens"] = json!(1);
+    let start = json!({"type": "message_start", "message": {
+        "id": id, "type": "message", "role": "assistant", "model": model, "content": [],
+        "stop_reason": null, "stop_sequence": null, "usage": start_usage,
+    }});
+    Event::new("message_start", start.to_string()).encode()
+}
+
+/// An `error` event of type `overloaded_error`: how a stream that has begun ends when the
+/// answer cannot be given after all (Claude Code reports it and may retry).
+pub fn overloaded_event(message: &str) -> Vec<u8> {
+    let e = json!({"type": "error", "error": {"type": "overloaded_error", "message": message}});
+    Event::new("error", e.to_string()).encode()
+}
+
+/// The events after `message_start`: the text block, the final usage and `message_stop`.
+pub fn message_rest_events(text: &str, usage: AnswerUsage) -> Vec<u8> {
     let events = [
-        json!({"type": "message_start", "message": {
-            "id": id, "type": "message", "role": "assistant", "model": model, "content": [],
-            "stop_reason": null, "stop_sequence": null, "usage": start_usage,
-        }}),
         json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
         json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
         json!({"type": "content_block_stop", "index": 0}),
@@ -174,6 +256,54 @@ mod tests {
                 {"role": "user", "content": [{"type": "text", "text": "Your task is to create a detailed summary of the conversation so far."}]},
             ],
         })
+    }
+
+    fn explore_request() -> Value {
+        json!({
+            "model": "claude-opus-5-5",
+            "system": [{"type": "text", "text": "You are a file search specialist.\n=== CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===\nOnly read."}],
+            "tools": [{"name": "Read", "description": "Reads a file."}],
+            "messages": [
+                {"role": "system", "content": "# Environment\n - Primary working directory: /p"},
+                {"role": "user", "content": "Find where the parser is built."},
+            ],
+        })
+    }
+
+    #[test]
+    fn read_only_subagents_are_recognized_on_their_first_request() {
+        let r = explore_request();
+        assert!(is_read_only_start(None, &r));
+        assert!(is_read_only_start(Some("Explore"), &r));
+        assert!(is_read_only_start(Some("Plan"), &r));
+        assert!(
+            !is_read_only_start(Some("general-purpose"), &r),
+            "the header decides"
+        );
+        let mut plain = r.clone();
+        plain["system"] = json!("You are a helpful agent.");
+        assert!(!is_read_only_start(None, &plain));
+        assert!(is_read_only_start(Some("Explore"), &plain));
+        let mut later = r.clone();
+        let m = later["messages"].as_array_mut().unwrap();
+        m.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}));
+        m.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x"}]}));
+        assert!(!is_read_only_start(Some("Explore"), &later));
+        assert!(!is_read_only_start(
+            Some("Explore"),
+            &json!({"messages": []})
+        ));
+        assert!(!is_read_only_start(None, &Value::Null));
+    }
+
+    #[test]
+    fn the_explore_prompt_carries_the_task() {
+        let body = serde_json::to_vec(&explore_request()).unwrap();
+        let p = explore_prompt(&body).unwrap();
+        assert!(p.starts_with(EXPLORE_PREAMBLE));
+        assert!(p.contains("READ-ONLY MODE") && p.contains("Find where the parser is built."));
+        assert!(p.ends_with("answer with its final report."));
+        assert!(explore_prompt(b"[]").is_err());
     }
 
     #[test]

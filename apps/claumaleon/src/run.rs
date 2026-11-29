@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use claumaleon_daemon::{ClaudeTarget, Daemon, Offloads, UsageLog, load_config};
+use claumaleon_daemon::{ClaudeTarget, Daemon, Offloads, Quotas, UsageLog, load_config};
 use claumaleon_proxy::{CaMaterial, Offloader, Routing, ca_key_name, proxy_url, serve};
 use claumaleon_secrets::{Secret, SecretStore};
 use claumaleon_secrets_keychain::KeychainStore;
@@ -89,6 +89,10 @@ pub async fn run(paths: &Paths, listen: SocketAddr) -> Result<()> {
     })
     .await?;
     let offloader: Arc<dyn Offloader> = Arc::new(offloads.clone());
+    let quotas = Quotas::new(
+        routing.clone(),
+        Arc::new(crate::limits::Reader::new(routing.clone())?),
+    );
     let daemon = Arc::new(Daemon::new(
         routing.clone(),
         secrets.clone(),
@@ -104,6 +108,7 @@ pub async fn run(paths: &Paths, listen: SocketAddr) -> Result<()> {
         },
         usage_log,
         offloads,
+        quotas,
     ));
     let (usage_tx, usage_rx) = mpsc::channel(USAGE_QUEUE);
     let recorder = tokio::spawn(daemon.clone().record_usage(usage_rx));

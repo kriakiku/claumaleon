@@ -17,10 +17,11 @@ mod offload;
 mod tap;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use claumaleon_route::{Config, ProviderId};
-use claumaleon_secrets::{SecretName, SecretStore};
+use claumaleon_secrets::{Secret, SecretName, SecretStore};
+use claumaleon_usage::Limit;
 use hudsucker::Proxy;
 use hudsucker::certificate_authority::RcgenAuthority;
 use hudsucker::rcgen::{Issuer, KeyPair};
@@ -47,9 +48,15 @@ pub enum ProxyError {
 }
 
 /// The configuration the proxy routes with; replaced as a whole, read once per request, so a
-/// request never sees half of a change.
+/// request never sees half of a change. Also holds what the proxy saw of the subscription.
 pub struct Routing {
     config: RwLock<Arc<Config>>,
+    bearer: Mutex<Option<Secret>>,
+    limits: Mutex<Option<(Vec<Limit>, u64)>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Routing {
@@ -57,6 +64,38 @@ impl Routing {
     pub fn new(config: Config) -> Self {
         Self {
             config: RwLock::new(Arc::new(config)),
+            bearer: Mutex::new(None),
+            limits: Mutex::new(None),
+        }
+    }
+
+    /// The subscription's OAuth token on Claude Code's latest request, kept in memory only
+    /// (Claude Code refreshes it; this follows). Used for nothing but reading the
+    /// subscription's limits from Anthropic.
+    pub fn subscription_token(&self) -> Option<Secret> {
+        lock(&self.bearer).clone()
+    }
+
+    /// The limits on the latest subscription response from Anthropic, and when it came
+    /// (milliseconds since the Unix epoch).
+    pub fn subscription_limits(&self) -> Option<(Vec<Limit>, u64)> {
+        lock(&self.limits).clone()
+    }
+
+    /// Keeps `token` as the subscription's latest OAuth token.
+    pub fn saw_token(&self, token: &str) {
+        let mut bearer = lock(&self.bearer);
+        if bearer.as_ref().and_then(Secret::expose_str) != Some(token)
+            && let Ok(s) = Secret::new(token.as_bytes().to_vec())
+        {
+            *bearer = Some(s);
+        }
+    }
+
+    /// Keeps `limits` (unless empty) as the latest seen on a subscription response, at `at_ms`.
+    pub fn saw_limits(&self, limits: Vec<Limit>, at_ms: u64) {
+        if !limits.is_empty() {
+            *lock(&self.limits) = Some((limits, at_ms));
         }
     }
 

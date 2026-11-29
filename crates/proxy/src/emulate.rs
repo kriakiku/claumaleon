@@ -31,7 +31,7 @@ use crate::provider_key_name;
 use crate::tap::{Pending, UsageSink, channel, now_ms, submit};
 
 /// How often the stream gets a `ping` while the advisor works.
-const PING_EVERY: Duration = Duration::from_secs(15);
+pub(crate) const PING_EVERY: Duration = Duration::from_secs(15);
 /// How long one consultation may take.
 const ADVISOR_TIMEOUT: Duration = Duration::from_secs(300);
 /// The largest advisor response or upstream error body read, in bytes.

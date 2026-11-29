@@ -76,8 +76,9 @@ struct MenuView: View {
                         .foregroundStyle(.secondary)
                 }
                 UsageSummaryLine()
+                LimitsSummaryLine()
                 if let a = state.status?.antigravity, a.on {
-                    Text("Antigravity: \([a.compact ? "compaction" : nil, a.advisor ? "advisor" : nil].compactMap { $0 }.joined(separator: " and "))"
+                    Text("Antigravity: \([a.compact ? "compaction" : nil, a.advisor ? "advisor" : nil, a.explore ? "Explore" : nil].compactMap { $0 }.joined(separator: ", "))"
                         + (a.autoApprove ? ", approved automatically" : ", asks first"))
                         .font(.caption)
                         .foregroundStyle(.secondary)

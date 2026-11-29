@@ -1,4 +1,7 @@
-//! Anthropic's list prices (claude.com/pricing, November 2026), USD per million tokens.
+//! List prices, USD per million tokens: Anthropic's (claude.com/pricing, November 2026) and
+//! the Gemini API's for the models Antigravity offers (ai.google.dev/gemini-api/docs/pricing,
+//! November 2026; the regular prices, not the introductory ones that end on 1 December 2026
+//! and 1 January 2027). Gemini caches implicitly: no write price, so writes cost as input.
 
 use crate::Tokens;
 
@@ -27,7 +30,8 @@ const fn r(input: f64, write_5m: f64, write_1h: f64, read: f64, output: f64) -> 
     }
 }
 
-/// Model id prefixes and their rates; the longest matching prefix wins.
+/// Model id prefixes and their rates; the longest matching prefix wins. Versions are written
+/// with dashes (`gemini-3-8-flash`): names are matched after [`canonical`].
 const TABLE: &[(&str, Rate)] = &[
     ("claude-fable-5-2", r(8.0, 10.0, 16.0, 0.20, 40.0)),
     ("claude-mythos-5-2", r(8.0, 10.0, 16.0, 0.20, 40.0)),
@@ -48,6 +52,11 @@ const TABLE: &[(&str, Rate)] = &[
     ("claude-sonnet-4", r(3.0, 3.75, 6.0, 0.30, 15.0)),
     ("claude-haiku-4-5", r(1.0, 1.25, 2.0, 0.10, 5.0)),
     ("claude-3-5-haiku", r(0.8, 1.0, 1.6, 0.08, 4.0)),
+    ("gemini-4-carbon", r(4.0, 4.0, 4.0, 0.20, 20.0)),
+    ("gemini-4-argon", r(4.0, 4.0, 4.0, 0.20, 20.0)),
+    ("gemini-4-neon", r(3.0, 3.0, 3.0, 0.15, 15.0)),
+    ("gemini-4-hydrogen", r(1.5, 1.5, 1.5, 0.075, 7.5)),
+    ("gemini-3-8-flash", r(1.5, 1.5, 1.5, 0.15, 7.5)),
 ];
 
 /// Haiku 5.5 is priced by prompt size: up to this many prompt tokens, and above.
@@ -56,9 +65,11 @@ const HAIKU_5_5_SMALL: Rate = r(0.10, 0.125, 0.20, 0.01, 0.50);
 const HAIKU_5_5_LARGE: Rate = r(0.50, 0.625, 1.0, 0.05, 2.50);
 
 /// The list price of `model` for a prompt of `prompt_tokens`; `None` for models not in the
-/// table (a provider's own names, unknown models).
+/// table (a provider's own names, unknown models). Router-style names of Anthropic's models
+/// are understood too: `anthropic/claude-opus-5.5` is `claude-opus-5-5`.
 pub fn rate(model: &str, prompt_tokens: u64) -> Option<Rate> {
-    let model = model.trim();
+    let model = canonical(model);
+    let model = model.as_str();
     if model.starts_with("claude-haiku-5-5") {
         return Some(if prompt_tokens > HAIKU_5_5_TIER {
             HAIKU_5_5_LARGE
@@ -77,6 +88,23 @@ pub fn rate(model: &str, prompt_tokens: u64) -> Option<Rate> {
         })
         .max_by_key(|(prefix, _)| prefix.len())
         .map(|(_, rate)| *rate)
+}
+
+/// `model` without an `anthropic/` prefix and with dots between digits as dashes.
+fn canonical(model: &str) -> String {
+    let model = model.trim();
+    let model = model.strip_prefix("anthropic/").unwrap_or(model);
+    let chars: Vec<char> = model.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let between_digits = i > 0
+                && chars[i - 1].is_ascii_digit()
+                && chars.get(i + 1).is_some_and(char::is_ascii_digit);
+            if c == '.' && between_digits { '-' } else { c }
+        })
+        .collect()
 }
 
 /// What `tokens` cost on `model` at list price, in USD.
@@ -106,6 +134,27 @@ mod tests {
         assert_eq!(rate("claude-sonnet-4-6", 0).unwrap().output, 15.0);
         assert!(rate("claude-opus-55", 0).is_none());
         assert!(rate("vendor/opus", 0).is_none());
+        assert!(rate("openai/claude-opus-5-5", 0).is_none());
+    }
+
+    #[test]
+    fn gemini() {
+        // Antigravity names carry the thinking level.
+        assert_eq!(rate("gemini-4-neon-high", 0).unwrap().output, 15.0);
+        assert_eq!(rate("gemini-4-neon", 0).unwrap().read, 0.15);
+        assert_eq!(rate("gemini-3.8-flash-low", 0).unwrap().input, 1.5);
+        assert!(rate("gemini-4-neonx", 0).is_none());
+    }
+
+    #[test]
+    fn router_names() {
+        assert_eq!(rate("anthropic/claude-opus-5.5", 0).unwrap().input, 4.0);
+        assert_eq!(rate("anthropic/claude-sonnet-4.6", 0).unwrap().output, 15.0);
+        assert_eq!(rate("claude-opus-4.8", 0).unwrap().input, 5.0);
+        assert_eq!(
+            rate("anthropic/claude-haiku-5.5", 1).unwrap(),
+            HAIKU_5_5_SMALL
+        );
     }
 
     #[test]

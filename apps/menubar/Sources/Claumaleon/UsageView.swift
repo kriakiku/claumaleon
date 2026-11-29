@@ -53,6 +53,9 @@ struct UsageTab: View {
                     .help("Refresh")
             }
 
+            if let limits = report?.limits {
+                LimitsSection(limits: limits)
+            }
             if let report {
                 if report.totals.requests == 0 {
                     ContentUnavailableView(
@@ -73,9 +76,10 @@ struct UsageTab: View {
                             GroupTable(title: "Models", groups: report.byModel, total: report.totals, label: { $0 })
                             SessionsTable(sessions: report.bySession)
                             RecentTable(recent: report.recent)
-                            Text("Costs are estimates at Anthropic's API list prices, scaled by each provider's "
-                                + "price percentage (Providers tab). For the subscription they show what the same "
-                                + "tokens would cost through the API, not what you pay.")
+                            Text("Costs are estimates at API list prices (Anthropic's; the Gemini API's for "
+                                + "Antigravity), scaled by each provider's price percentage (Providers tab). For the "
+                                + "subscription and Antigravity they show what the same tokens would cost through "
+                                + "the API, not what you pay.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -290,6 +294,84 @@ private struct RecentTable: View {
                 .width(80)
             }
             .frame(height: 240)
+        }
+    }
+}
+
+/// How much of the subscriptions' 5-hour and weekly limits is left.
+private struct LimitsSection: View {
+    let limits: UsageLimits
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 16) {
+            QuotaBox(title: "Claude subscription", quota: limits.claude)
+            QuotaBox(title: "Antigravity", quota: limits.antigravity)
+        }
+    }
+}
+
+private struct QuotaBox: View {
+    let title: String
+    let quota: UsageQuota
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title).font(.headline)
+                Spacer()
+                if let at = quota.checkedMs {
+                    Text(Fmt.date(at), style: .relative).font(.caption2).foregroundStyle(.secondary)
+                        .help("When the limits were read")
+                }
+            }
+            ForEach(quota.limits) { l in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("\(l.group) · \(l.windowName)").font(.caption)
+                        Spacer()
+                        Text("\(Fmt.percent(l.left)) left").font(.caption.weight(.semibold)).monospacedDigit()
+                    }
+                    ProgressView(value: min(1, l.used))
+                        .tint(l.used >= 0.9 ? .red : l.used >= 0.7 ? .orange : .accentColor)
+                    if let r = l.resetsAtMs {
+                        Text("Starts over in \(Fmt.until(r))").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let e = quota.error {
+                Text(e).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if quota.limits.isEmpty {
+                Text("Reading…").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+/// One line per service for the menu: the least left of its 5-hour and weekly limits.
+struct LimitsSummaryLine: View {
+    @Environment(AppState.self) private var state
+
+    private func line(_ name: String, _ q: UsageQuota) -> String? {
+        guard !q.limits.isEmpty else { return nil }
+        let parts = ["5h", "week"].compactMap { w -> String? in
+            guard let least = q.limits.filter({ $0.window == w }).min(by: { $0.left < $1.left }) else { return nil }
+            return "\(w == "5h" ? "5 h" : "week") \(Fmt.percent(least.left))"
+        }
+        return "\(name): \(parts.joined(separator: " · ")) left"
+    }
+
+    var body: some View {
+        if let limits = state.limits {
+            ForEach([line("Claude", limits.claude), line("Antigravity", limits.antigravity)].compactMap { $0 }, id: \.self) { text in
+                HStack(spacing: 6) {
+                    Image(systemName: "gauge.with.dots.needle.33percent").foregroundStyle(.secondary)
+                    Text(text).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
+                .help("The least left in each window; see Settings → Usage")
+            }
         }
     }
 }

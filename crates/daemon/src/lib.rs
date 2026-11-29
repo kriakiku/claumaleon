@@ -8,6 +8,7 @@
 //! Antigravity and keeps its history.
 
 mod claude;
+mod limits;
 mod offloads;
 mod store;
 mod usage;
@@ -28,6 +29,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
 pub use claude::{ClaudeError, ClaudeTarget, MAX_SETTINGS_BYTES};
+pub use limits::{FIRST_READ_WAIT, LIMITS_FRESH, LIMITS_RETRY, LimitReader, Quotas};
 pub use offloads::{
     APPROVAL_TIMEOUT, Agent, AgentAnswer, MAX_ENTRIES, MAX_RUNNING, Offloads, RUN_TIMEOUT,
     SIGN_IN_TIMEOUT, gemini_key_name,
@@ -47,6 +49,7 @@ pub struct Daemon {
     write: Mutex<()>,
     usage: std::sync::Mutex<UsageLog>,
     offloads: Offloads,
+    quotas: Quotas,
 }
 
 /// Milliseconds since the Unix epoch.
@@ -60,7 +63,8 @@ impl Daemon {
     /// A daemon over `routing` (already holding the configuration read from `config_path`).
     /// `claude` says where Claude Code's settings are and what they should point at; its proxy
     /// URL and CA path are also reported in [`Status`]. `usage` holds the usage stored so far;
-    /// `offloads` the requests handed to Antigravity (the proxy's offloader).
+    /// `offloads` the requests handed to Antigravity (the proxy's offloader); `quotas` the
+    /// subscriptions' limits, reported with the usage.
     pub fn new(
         routing: Arc<Routing>,
         secrets: Arc<dyn SecretStore>,
@@ -68,6 +72,7 @@ impl Daemon {
         claude: ClaudeTarget,
         usage: UsageLog,
         offloads: Offloads,
+        quotas: Quotas,
     ) -> Self {
         Self {
             routing,
@@ -77,6 +82,7 @@ impl Daemon {
             write: Mutex::new(()),
             usage: std::sync::Mutex::new(usage),
             offloads,
+            quotas,
         }
     }
 
@@ -138,7 +144,9 @@ impl Daemon {
     pub async fn handle(&self, request: Request) -> Response {
         match request {
             Request::Usage { since_ms } => {
-                return Response::Usage(Box::new(self.usage_report(since_ms)));
+                let mut report = self.usage_report(since_ms);
+                report.limits = self.quotas.current().await;
+                return Response::Usage(Box::new(report));
             }
             Request::Antigravity => return self.antigravity(),
             Request::DecideOffload { id, approve } => {

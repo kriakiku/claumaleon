@@ -514,6 +514,97 @@ async fn a_declined_compaction_goes_the_usual_way() {
     assert_eq!(record.kind, TaskKind::Compact);
 }
 
+fn explore_request(client: &reqwest::Client, agent: &str) -> reqwest::RequestBuilder {
+    let body = serde_json::json!({
+        "model": "claude-opus-5-5",
+        "stream": true,
+        "system": [{"type": "text", "text": "You are a file search specialist for Claude Code."}],
+        "tools": [{"name": "Read"}, {"name": "Grep"}],
+        "messages": [
+            {"role": "system", "content": "# Environment\n - Primary working directory: /tmp/proj"},
+            {"role": "user", "content": "Find where the parser is built."},
+        ],
+    });
+    client
+        .post("https://api.anthropic.com/v1/messages?beta=true")
+        .header("authorization", "Bearer sk-ant-oat01-test")
+        .header("x-claude-code-agent-type", agent)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+}
+
+#[tokio::test]
+async fn hands_read_only_subagents_to_antigravity() {
+    let off = fake(Some("The parser is built in src/parse.rs:12."));
+    let mut s = setup_full(
+        "relay",
+        "[antigravity]\nexplore = true",
+        "",
+        plain,
+        off.clone(),
+    )
+    .await;
+    put_key(&s).await;
+
+    let res = explore_request(&s.client, "Explore").send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let wire = res.bytes().await.unwrap();
+    let mut events = Vec::new();
+    let mut d = Decoder::new();
+    d.push(&wire, &mut events).unwrap();
+    d.finish(&mut events).unwrap();
+    let mut m = MessageBuilder::new();
+    for e in &events {
+        m.apply(&serde_json::from_str(&e.data).unwrap()).unwrap();
+    }
+    assert_eq!(
+        m.content(),
+        vec![
+            serde_json::json!({"type": "text", "text": "The parser is built in src/parse.rs:12."})
+        ]
+    );
+    assert!(
+        s.seen.lock().unwrap().is_empty(),
+        "the provider got nothing"
+    );
+    let jobs = off.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].kind, TaskKind::Subagent);
+    assert_eq!(jobs[0].project.as_deref(), Some("/tmp/proj"));
+    assert!(jobs[0].prompt.contains("Find where the parser is built."));
+    let record = s.usage.recv().await.unwrap();
+    assert_eq!(
+        (record.target.as_str(), record.kind),
+        ("antigravity", TaskKind::Subagent)
+    );
+
+    // Other subagents go the usual way.
+    let res = explore_request(&s.client, "general-purpose")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.text().await.unwrap(), SSE);
+    assert_eq!(off.jobs.lock().unwrap().len(), 1);
+    assert_eq!(s.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn read_only_subagents_stay_when_explore_is_off() {
+    let off = fake(Some("never"));
+    let s = setup_full(
+        "relay",
+        "[antigravity]\ncompact = true",
+        "",
+        plain,
+        off.clone(),
+    )
+    .await;
+    put_key(&s).await;
+    let res = explore_request(&s.client, "Explore").send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), SSE);
+    assert!(off.jobs.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn compaction_stays_when_not_handed_over() {
     let off = fake(Some("never"));

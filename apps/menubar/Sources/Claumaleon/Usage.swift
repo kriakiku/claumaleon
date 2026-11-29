@@ -138,6 +138,61 @@ struct UsageRecent: Decodable, Hashable, Identifiable, Sendable {
     var tokens: Int { input + output + cacheWrite + cacheRead }
 }
 
+/// One limit of a subscription: a 5-hour or weekly window over a group of models.
+struct UsageLimit: Decodable, Hashable, Identifiable, Sendable {
+    let group: String
+    /// `5h` or `week`.
+    let window: String
+    /// The fraction used; 1 is exhausted.
+    let used: Double
+    let resetsAtMs: Int64?
+    var id: String { "\(group)-\(window)" }
+    var left: Double { max(0, 1 - used) }
+    var windowName: String { window == "5h" ? "5 hours" : "Week" }
+
+    enum CodingKeys: String, CodingKey {
+        case group, window, used
+        case resetsAtMs = "resets_at_ms"
+    }
+}
+
+/// What is known about one service's limits.
+struct UsageQuota: Decodable, Sendable {
+    var limits: [UsageLimit] = []
+    var checkedMs: Int64?
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case limits, error
+        case checkedMs = "checked_ms"
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        limits = try c.decodeIfPresent([UsageLimit].self, forKey: .limits) ?? []
+        checkedMs = try c.decodeIfPresent(Int64.self, forKey: .checkedMs)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+/// The limits of the Claude subscription and of Antigravity, now.
+struct UsageLimits: Decodable, Sendable {
+    var claude = UsageQuota()
+    var antigravity = UsageQuota()
+
+    enum CodingKeys: String, CodingKey { case claude, antigravity }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        claude = try c.decodeIfPresent(UsageQuota.self, forKey: .claude) ?? UsageQuota()
+        antigravity = try c.decodeIfPresent(UsageQuota.self, forKey: .antigravity) ?? UsageQuota()
+    }
+}
+
 struct UsageReport: Decodable, Sendable {
     let sinceMs: Int64
     let totals: UsageRow
@@ -147,9 +202,10 @@ struct UsageReport: Decodable, Sendable {
     let bySession: [UsageSession]
     let hourly: [UsageBucket]
     let recent: [UsageRecent]
+    let limits: UsageLimits?
 
     enum CodingKeys: String, CodingKey {
-        case totals, hourly, recent
+        case totals, hourly, recent, limits
         case sinceMs = "since_ms"
         case byTarget = "by_target"
         case byModel = "by_model"
@@ -182,6 +238,16 @@ enum Fmt {
     static func percent(_ v: Double) -> String { String(format: "%.0f%%", v * 100) }
 
     static func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
+
+    /// How long until `ms`: `45m`, `3h 10m`, `6d 21h`.
+    static func until(_ ms: Int64) -> String {
+        let mins = max(0, (ms - Int64(Date().timeIntervalSince1970 * 1000)) / 60_000)
+        switch mins {
+        case ..<60: return "\(mins)m"
+        case ..<1440: return "\(mins / 60)h \(mins % 60)m"
+        default: return "\(mins / 1440)d \(mins % 1440 / 60)h"
+        }
+    }
 
     static func duration(_ ms: Int64) -> String {
         ms < 1000 ? "\(ms) ms" : String(format: "%.1f s", Double(ms) / 1000)

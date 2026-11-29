@@ -20,11 +20,11 @@ pub use beta::{
 };
 pub use config::{
     AdvisorMode, Antigravity, AuthScheme, Config, ConfigError, DEFAULT_ADVISOR, DEFAULT_COMPACT,
-    MAX_CONFIG_BYTES, MAX_LIST, MAX_MODEL_RENAMES, MAX_PRICE_PERCENT, MAX_PROVIDER_ID,
-    MAX_PROVIDERS, MAX_ROUTES, MAX_TEXT, ModelPattern, Provider, ProviderId, Route, Target,
-    TaskModel,
+    DEFAULT_EXPLORE, MAX_CONFIG_BYTES, MAX_LIST, MAX_MODEL_RENAMES, MAX_PRICE_PERCENT,
+    MAX_PROVIDER_ID, MAX_PROVIDERS, MAX_ROUTES, MAX_TEXT, ModelPattern, Provider, ProviderId,
+    Route, Target, TaskModel,
 };
 pub use rewrite::{
     ANTHROPIC_HOST, Credential, MAX_BODY_BYTES, RouteError, Routed, credential, emulate_advisor,
-    is_inference, request_model, resolve, route, strip_client_betas,
+    is_inference, request_model, resolve, route, strip_client_betas, subscription_token,
 };

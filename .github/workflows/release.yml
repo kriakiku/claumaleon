@@ -37,7 +37,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
-      # Optional: a Developer ID makes Gatekeeper and the Keychain trust the app across updates.
+      # The self-signed "Claumaleon Code Signing" certificate gives every release the same code
+      # identity, so the Keychain keeps trusting the daemon across updates.
+      SIGNING_P12: ${{ secrets.SIGNING_P12 }}
+      SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+      SIGNING_IDENTITY: ${{ secrets.SIGNING_IDENTITY }}
+      # Optional: a Developer ID replaces it and makes Gatekeeper trust the app too.
       DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
       DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
       DEVELOPER_ID_IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY }}
@@ -65,28 +70,33 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Import the Developer ID certificate
-        if: env.DEVELOPER_ID_P12 != ''
+      - name: Import the signing certificate
+        if: env.DEVELOPER_ID_P12 != '' || env.SIGNING_P12 != ''
         run: |
+          if [ -n "$DEVELOPER_ID_P12" ]; then
+            p12=$DEVELOPER_ID_P12 p12_password=$DEVELOPER_ID_PASSWORD identity=$DEVELOPER_ID_IDENTITY
+          else
+            p12=$SIGNING_P12 p12_password=$SIGNING_PASSWORD identity=$SIGNING_IDENTITY
+          fi
           keychain="$RUNNER_TEMP/signing.keychain-db"
           password=$(openssl rand -hex 24)
-          printf '%s' "$DEVELOPER_ID_P12" | base64 --decode > "$RUNNER_TEMP/id.p12"
+          printf '%s' "$p12" | base64 --decode > "$RUNNER_TEMP/id.p12"
           security create-keychain -p "$password" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$password" "$keychain"
-          security import "$RUNNER_TEMP/id.p12" -k "$keychain" -P "$DEVELOPER_ID_PASSWORD" -T /usr/bin/codesign
+          security import "$RUNNER_TEMP/id.p12" -k "$keychain" -P "$p12_password" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
           existing=()
           while read -r k; do existing+=("$(echo "$k" | tr -d '"')"); done < <(security list-keychains -d user)
           security list-keychains -d user -s "$keychain" "${existing[@]}"
           rm "$RUNNER_TEMP/id.p12"
-          echo "CLAUMALEON_SIGN=$DEVELOPER_ID_IDENTITY" >> "$GITHUB_ENV"
+          echo "CLAUMALEON_SIGN=$identity" >> "$GITHUB_ENV"
 
       - name: Build Claumaleon.app and Claumaleon.dmg
         run: bash apps/menubar/bundle.sh
 
       - name: Notarize
-        if: env.CLAUMALEON_SIGN != '' && env.APPLE_ID != ''
+        if: env.DEVELOPER_ID_P12 != '' && env.APPLE_ID != ''
         run: |
           xcrun notarytool submit apps/menubar/build/Claumaleon.dmg --wait \
             --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"

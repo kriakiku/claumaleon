@@ -26,6 +26,8 @@ final class AppState {
     private(set) var claudeNeedsRestart = false
     /// Today's usage totals, for the menu.
     private(set) var today: UsageRow?
+    /// The subscriptions' limits, for the menu.
+    private(set) var limits: UsageLimits?
     /// Whether the daemon was restarted once because it was older than the app.
     private var restartedForVersion = false
     /// The Antigravity history and agent, once loaded.
@@ -143,9 +145,12 @@ final class AppState {
         if await perform(.status) {
             await restartIfOutdated()
             let midnight = Int64(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970 * 1000)
-            today = await usage(sinceMs: midnight)?.totals
+            let report = await usage(sinceMs: midnight)
+            today = report?.totals
+            limits = report?.limits
         } else {
             today = nil
+            limits = nil
         }
     }
 
