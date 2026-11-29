@@ -165,6 +165,20 @@ final class AppState {
     }
 
     /// Usage since `sinceMs`; nil when the daemon cannot answer.
+    /// Claude Code's chats, most recent first; nil when the daemon cannot be reached.
+    func chats(limit: Int = 80) async -> [ChatSummary]? {
+        let client = self.client
+        return await Task.detached { try? client.chats(limit: limit) }.value
+    }
+
+    /// A chat and the transcript of the chat or of its subagent `agent`.
+    func chat(session: String, agent: String?) async -> Result<ChatDetail, Error> {
+        let client = self.client
+        return await Task.detached {
+            Result { try client.chat(session: session, agent: agent) }
+        }.value
+    }
+
     func usage(sinceMs: Int64) async -> UsageReport? {
         let client = self.client
         return await Task.detached { try? client.usage(sinceMs: sinceMs) }.value

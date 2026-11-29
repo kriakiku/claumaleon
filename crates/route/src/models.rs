@@ -69,9 +69,70 @@ pub fn aliases<'a>(available: impl IntoIterator<Item = &'a str> + Clone) -> Vec<
     out
 }
 
+/// Antigravity's limit groups: each model's use counts against one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaGroup {
+    /// Gemini models (`Gemini Models` in `agy /usage`).
+    Gemini,
+    /// Claude and GPT models (`Claude and GPT models`).
+    ClaudeGpt,
+}
+
+impl QuotaGroup {
+    /// The group `model` (or alias) counts against; `None` for a family not known.
+    pub fn of_model(model: &str) -> Option<Self> {
+        let model = model.to_ascii_lowercase();
+        if model.starts_with("gemini") {
+            Some(Self::Gemini)
+        } else if model.starts_with("claude") || model.starts_with("gpt") {
+            Some(Self::ClaudeGpt)
+        } else {
+            None
+        }
+    }
+
+    /// The group a limit group named `name` by `agy /usage` is.
+    pub fn of_limit(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        if name.contains("claude") || name.contains("gpt") {
+            Some(Self::ClaudeGpt)
+        } else if name.contains("gemini") {
+            Some(Self::Gemini)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn models_count_against_their_group() {
+        assert_eq!(
+            QuotaGroup::of_model("claude-opus-latest"),
+            Some(QuotaGroup::ClaudeGpt)
+        );
+        assert_eq!(
+            QuotaGroup::of_model("gpt-oss-120b-medium"),
+            Some(QuotaGroup::ClaudeGpt)
+        );
+        assert_eq!(
+            QuotaGroup::of_model("gemini-4-neon"),
+            Some(QuotaGroup::Gemini)
+        );
+        assert_eq!(QuotaGroup::of_model("llama"), None);
+        assert_eq!(
+            QuotaGroup::of_limit("Claude and GPT models"),
+            Some(QuotaGroup::ClaudeGpt)
+        );
+        assert_eq!(
+            QuotaGroup::of_limit("Gemini Models"),
+            Some(QuotaGroup::Gemini)
+        );
+        assert_eq!(QuotaGroup::of_limit("All models"), None);
+    }
 
     const AGY: &[&str] = &[
         "gemini-4-neon",

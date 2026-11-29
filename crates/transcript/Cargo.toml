@@ -1,0 +1,21 @@
+[package]
+name = "claumaleon-transcript"
+description = "Claude Code's chat transcripts read for people: chats, their subagents and what each said and did"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+claumaleon-usage.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.dojo]
+kind = "library"

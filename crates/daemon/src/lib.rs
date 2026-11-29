@@ -5,8 +5,10 @@
 //! proxy. [`Daemon::serve`] answers requests on a Unix socket, one JSON line each, for clients
 //! running as the socket owner only. [`Daemon::record_usage`] stores the proxy's usage records
 //! ([`UsageLog`]), which `usage` requests report on. [`Offloads`] runs what the proxy hands to
-//! Antigravity and keeps its history.
+//! Antigravity and keeps its history. [`Chats`] reads Claude Code's own transcripts for the
+//! app's Chats tab.
 
+mod chats;
 mod claude;
 mod limits;
 mod offloads;
@@ -28,11 +30,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
+pub use chats::{ACTIVE_WITHIN, CACHED_TRANSCRIPTS, Chats, DEFAULT_CHATS, VIEW_BYTES, VIEW_ITEMS};
 pub use claude::{ClaudeError, ClaudeTarget, MAX_SETTINGS_BYTES};
 pub use limits::{FIRST_READ_WAIT, LIMITS_FRESH, LIMITS_RETRY, LimitReader, Quotas};
 pub use offloads::{
-    APPROVAL_TIMEOUT, Agent, AgentAnswer, MAX_ENTRIES, MAX_RUNNING, MAX_TRACED, Offloads, Progress,
-    RUN_TIMEOUT, SIGN_IN_TIMEOUT, gemini_key_name,
+    APPROVAL_TIMEOUT, Agent, AgentAnswer, AgentLimits, MAX_ENTRIES, MAX_RUNNING, MAX_TRACED,
+    Offloads, Progress, RUN_TIMEOUT, SIGN_IN_TIMEOUT, gemini_key_name,
 };
 pub use store::{StoreError, load_config, save_config};
 pub use usage::{MAX_RECORDS, RETENTION_MS, UsageLog};
@@ -50,6 +53,7 @@ pub struct Daemon {
     usage: std::sync::Mutex<UsageLog>,
     offloads: Offloads,
     quotas: Quotas,
+    chats: Arc<Chats>,
 }
 
 /// Milliseconds since the Unix epoch.
@@ -64,7 +68,8 @@ impl Daemon {
     /// `claude` says where Claude Code's settings are and what they should point at; its proxy
     /// URL and CA path are also reported in [`Status`]. `usage` holds the usage stored so far;
     /// `offloads` the requests handed to Antigravity (the proxy's offloader); `quotas` the
-    /// subscriptions' limits, reported with the usage.
+    /// subscriptions' limits, reported with the usage. Claude Code's chats are read from the
+    /// `projects` directory beside its settings.
     pub fn new(
         routing: Arc<Routing>,
         secrets: Arc<dyn SecretStore>,
@@ -74,7 +79,12 @@ impl Daemon {
         offloads: Offloads,
         quotas: Quotas,
     ) -> Self {
+        let projects = claude
+            .settings
+            .parent()
+            .map_or_else(|| PathBuf::from("projects"), |d| d.join("projects"));
         Self {
+            chats: Arc::new(Chats::new(projects)),
             routing,
             secrets,
             config_path,
@@ -149,6 +159,26 @@ impl Daemon {
                 return Response::Usage(Box::new(report));
             }
             Request::Antigravity => return self.antigravity(),
+            Request::Chats { limit } => {
+                let chats = self.chats.clone();
+                let list = tokio::task::spawn_blocking(move || chats.list(limit, now_ms())).await;
+                return match list {
+                    Ok(list) => Response::Chats(list),
+                    Err(_) => Response::error(ErrorCode::Storage, "reading the chats failed"),
+                };
+            }
+            Request::Chat { session, agent } => {
+                let chats = self.chats.clone();
+                let detail = tokio::task::spawn_blocking(move || {
+                    chats.chat(&session, agent.as_deref(), now_ms())
+                })
+                .await;
+                return match detail {
+                    Ok(Ok(d)) => Response::Chat(Box::new(d)),
+                    Ok(Err(e)) => Response::error(ErrorCode::NotFound, e),
+                    Err(_) => Response::error(ErrorCode::Storage, "reading the chat failed"),
+                };
+            }
             Request::DecideOffload { id, approve } => {
                 self.offloads.decide(id, approve);
                 return self.antigravity();
@@ -194,7 +224,9 @@ impl Daemon {
             | Request::ProbeAntigravity
             | Request::ClearOffloads
             | Request::SignInAntigravity
-            | Request::SignOutAntigravity => Ok(()),
+            | Request::SignOutAntigravity
+            | Request::Chats { .. }
+            | Request::Chat { .. } => Ok(()),
             Request::SetGeminiKey { key } => {
                 let secret = Secret::new(key.expose().as_bytes().to_vec())
                     .map_err(|e| fail(ErrorCode::BadRequest, e))?;
@@ -222,7 +254,7 @@ impl Daemon {
                     return Err(fail(ErrorCode::NoKey, "no Gemini API key stored"));
                 }
                 let mut c = (*self.routing.current()).clone();
-                c.antigravity = settings;
+                c.antigravity = *settings;
                 self.commit(c)
             }
             Request::Switch { target } => self.switch(target).await,

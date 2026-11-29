@@ -123,6 +123,32 @@ impl Quotas {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Starts reading Antigravity's limits when stale; the read to wait for when it is the
+    /// first.
+    fn start_antigravity(&self, s: &mut State, now: u64) -> Option<tokio::task::JoinHandle<()>> {
+        if !s.antigravity.due(now) {
+            return None;
+        }
+        let first = s.antigravity.tried_ms.is_none();
+        s.antigravity.reading = true;
+        s.antigravity.tried_ms = Some(now);
+        let (me, reader) = (self.clone(), self.reader.clone());
+        let task = tokio::spawn(async move {
+            let read = reader.antigravity().await;
+            me.lock().antigravity.store(read, now_ms());
+        });
+        first.then_some(task)
+    }
+
+    /// Antigravity's limits known now, read as [`Quotas::current`] reads them.
+    pub async fn antigravity(&self) -> Quota {
+        let wait = self.start_antigravity(&mut self.lock(), now_ms());
+        if let Some(task) = wait {
+            let _ = tokio::time::timeout(FIRST_READ_WAIT, task).await;
+        }
+        self.lock().antigravity.quota.clone()
+    }
+
     /// What is known now. Starts reading whatever is stale; waits up to [`FIRST_READ_WAIT`]
     /// only for a source never read before.
     pub async fn current(&self) -> Limits {
@@ -150,19 +176,7 @@ impl Quotas {
                     waits.push(task);
                 }
             }
-            if s.antigravity.due(now) {
-                let first = s.antigravity.tried_ms.is_none();
-                s.antigravity.reading = true;
-                s.antigravity.tried_ms = Some(now);
-                let (me, reader) = (self.clone(), self.reader.clone());
-                let task = tokio::spawn(async move {
-                    let read = reader.antigravity().await;
-                    me.lock().antigravity.store(read, now_ms());
-                });
-                if first {
-                    waits.push(task);
-                }
-            }
+            waits.extend(self.start_antigravity(&mut s, now));
         }
         if !waits.is_empty() {
             let all = async {
@@ -255,8 +269,19 @@ mod tests {
         assert_eq!(l.claude.limits.len(), 2);
         assert_eq!(l.claude.error, None);
         q.current().await;
+        assert_eq!(q.antigravity().await.limits.len(), 1);
         assert_eq!(reader.claude.load(Ordering::SeqCst), 1);
         assert_eq!(reader.agy.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn antigravity_alone_is_read_without_claude() {
+        let (q, reader, routing) = quotas(false);
+        routing_token(&routing);
+        let quota = q.antigravity().await;
+        assert_eq!(quota.limits.len(), 1);
+        assert!(quota.checked_ms.is_some());
+        assert_eq!(reader.claude.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

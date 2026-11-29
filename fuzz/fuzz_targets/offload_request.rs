@@ -1,12 +1,13 @@
 #![no_main]
 
-//! A Claude Code request body as the offload reads it: compaction and read-only subagent
-//! detection and the prompts handed to Antigravity, then the answer synthesized from whatever
-//! text came back.
+//! A Claude Code request body as the offload reads it: compaction, read-only subagent and
+//! background request detection and the prompts handed to Antigravity, the answer checks, then
+//! the answer synthesized from whatever text came back.
 
 use claumaleon_route::offload::{
-    AnswerUsage, advisor_prompt, compact_prompt, explore_prompt, is_compact, is_read_only_start,
-    message, message_events, message_rest_events, message_start_event,
+    AnswerFormat, AnswerUsage, advisor_prompt, check_answer, compact_prompt, explore_prompt,
+    helper_task, is_compact, is_read_only_start, message, message_events, message_rest_events,
+    message_start_event, read_only_agent,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -15,6 +16,19 @@ fuzz_target!(|body: &[u8]| {
         let _ = is_compact(&v);
         let _ = is_read_only_start(Some("Explore"), &v);
         let _ = is_read_only_start(None, &v);
+    }
+    let _ = read_only_agent(None, body);
+    if let Some(task) = helper_task(body) {
+        let _ = check_answer(&task.format, &task.prompt);
+    }
+    if let Ok(text) = std::str::from_utf8(body) {
+        for format in [
+            AnswerFormat::Json(vec!["title".into(), "branch".into()]),
+            AnswerFormat::Line(120),
+            AnswerFormat::Text(1000),
+        ] {
+            let _ = check_answer(&format, text);
+        }
     }
     let usage = AnswerUsage {
         input: 1,

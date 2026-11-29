@@ -1,5 +1,5 @@
 // The settings window: the proxy and Claude Code, providers (with their keys), per-model routes,
-// requests handed to Antigravity, token usage and estimated cost.
+// requests handed to Antigravity, token usage and estimated cost, Claude Code's chats.
 
 import AppKit
 import SwiftUI
@@ -15,6 +15,7 @@ struct SettingsView: View {
                 RoutesTab().tabItem { Text("Routes") }
                 AntigravityTab().tabItem { Text("Antigravity") }
                 UsageTab().tabItem { Text("Usage") }
+                ChatsTab().tabItem { Text("Chats") }
             }
             .padding()
             if let error = state.error {

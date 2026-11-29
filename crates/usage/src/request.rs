@@ -38,6 +38,10 @@ pub struct RequestInfo {
     pub session: Option<String>,
     /// The working directory the system prompt names.
     pub project: Option<String>,
+    /// The directory every working directory the conversation names lies in (the current one
+    /// and those it moved from, "… (was /old)"): `project` for a chat that never moved, their
+    /// common parent for one that moved between checkouts. `None` when they share only `/`.
+    pub workspace: Option<String>,
     /// The kind of task.
     pub kind: TaskKind,
     /// Whether the response streams.
@@ -104,6 +108,7 @@ pub fn describe(headers: &HeaderMap, body: &[u8]) -> RequestInfo {
             .map(|m| m.chars().take(128).collect()),
         session,
         project: environment(v.get("messages")).or_else(|| project_of(&system)),
+        workspace: workspace(&system, v.get("messages")),
         kind,
         stream: v.get("stream").and_then(Value::as_bool) == Some(true),
         threaded,
@@ -161,6 +166,66 @@ fn environment(messages: Option<&Value>) -> Option<String> {
         .find_map(|m| project_of(&system_text(m.get("content"))))
 }
 
+/// The common parent of every working directory `system` and the `system`-role messages name.
+fn workspace(system: &str, messages: Option<&Value>) -> Option<String> {
+    let texts = messages
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+        .map(|m| system_text(m.get("content")));
+    let mut common: Option<Vec<String>> = None;
+    for text in std::iter::once(system.to_owned()).chain(texts) {
+        for dir in directories(&text) {
+            let parts: Vec<String> = dir
+                .split('/')
+                .filter(|p| !p.is_empty() && *p != ".")
+                .map(str::to_owned)
+                .collect();
+            if parts.iter().any(|p| p == "..") {
+                return None;
+            }
+            common = Some(match common {
+                None => parts,
+                Some(c) => c
+                    .into_iter()
+                    .zip(parts)
+                    .take_while(|(a, b)| a == b)
+                    .map(|(a, _)| a)
+                    .collect(),
+            });
+        }
+    }
+    let common = common?;
+    (!common.is_empty()).then(|| format!("/{}", common.join("/")))
+}
+
+/// Every "working directory: /dir" and its "(was /old)" in `text`.
+fn directories(text: &str) -> Vec<&str> {
+    const MARK: &str = "working directory:";
+    let lower = text.to_ascii_lowercase();
+    let mut found = Vec::new();
+    for (at, _) in lower.match_indices(MARK) {
+        let Some(line) = text
+            .get(at + MARK.len()..)
+            .and_then(|rest| rest.lines().next())
+        else {
+            continue;
+        };
+        let line = line.trim();
+        let (dir, was) = match line.split_once(" (was ") {
+            Some((dir, was)) => (dir.trim_end(), was.strip_suffix(')').map(str::trim)),
+            None => (line, None),
+        };
+        for d in std::iter::once(dir).chain(was) {
+            if !d.is_empty() && d.len() <= MAX_PROJECT && d.starts_with('/') {
+                found.push(d);
+            }
+        }
+    }
+    found
+}
+
 fn project_of(system: &str) -> Option<String> {
     const MARK: &str = "working directory:";
     let lower = system.to_ascii_lowercase();
@@ -198,6 +263,7 @@ mod tests {
                 model: Some("claude-opus-5-5".into()),
                 session: Some("9f1c-22".into()),
                 project: Some("/Users/me/proj".into()),
+                workspace: Some("/Users/me/proj".into()),
                 kind: TaskKind::Main,
                 stream: true,
                 threaded: false,
@@ -220,6 +286,7 @@ mod tests {
             ],
         }));
         assert_eq!(i.project.as_deref(), Some("/Users/me/app"));
+        assert_eq!(i.workspace.as_deref(), Some("/Users/me/app"));
         assert_eq!(i.kind, TaskKind::Main);
 
         let continued = d(&json!({
@@ -229,6 +296,28 @@ mod tests {
         assert!(continued.threaded);
         assert_eq!(continued.kind, TaskKind::Main, "not a background call");
     }
+    #[test]
+    fn a_chat_moving_between_checkouts_works_in_their_parent() {
+        let i = d(&json!({
+            "tools": [{"name": "Bash"}],
+            "messages": [
+                {"role": "system", "content": "# Environment\n - Primary working directory: /dev/work\n"},
+                {"role": "user", "content": "working directory: /etc (a user's words count not)"},
+                {"role": "system", "content": "# Environment update\n - Primary working directory: /dev/work/hallway (was /dev/work)"},
+                {"role": "system", "content": "# Environment update\n - Primary working directory: /dev/work/rowboat (was /dev/work/hallway)"},
+            ],
+        }));
+        assert_eq!(i.project.as_deref(), Some("/dev/work/rowboat"));
+        assert_eq!(i.workspace.as_deref(), Some("/dev/work"));
+        let apart = d(&json!({
+            "system": "Primary working directory: /a/b",
+            "messages": [{"role": "system", "content": "Primary working directory: /c (was /a/b)"}],
+        }));
+        assert_eq!(apart.workspace, None, "only / in common");
+        let up = d(&json!({"system": "Primary working directory: /a/../b"}));
+        assert_eq!(up.workspace, None);
+    }
+
     #[test]
     fn read_only_subagents() {
         let body = json!({

@@ -20,6 +20,7 @@ claumaleon-route = { path = "../crates/route" }
 claumaleon-control = { path = "../crates/control" }
 claumaleon-usage = { path = "../crates/usage" }
 claumaleon-acp = { path = "../crates/acp" }
+claumaleon-transcript = { path = "../crates/transcript" }
 
 [[bin]]
 name = "route_config"
@@ -72,3 +73,10 @@ bench = false
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[[bin]]
+name = "transcript_lines"
+path = "fuzz_targets/transcript_lines.rs"
+test = false
+doc = false
+bench = false

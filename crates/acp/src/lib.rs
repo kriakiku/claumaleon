@@ -404,6 +404,45 @@ struct Turn<'a, 'b> {
 pub const CHANGING_KINDS: &[&str] = &["edit", "delete", "move", "execute"];
 
 impl Answer {
+    /// How many of its tool calls got nothing: refused or failed (a read outside the
+    /// sandbox fails without asking). Counted from the kept steps.
+    pub fn blocked(&self) -> u32 {
+        let n = self
+            .steps
+            .iter()
+            .filter(
+                |s| matches!(s, Step::Tool { status, denied, .. } if *denied || status == "failed"),
+            )
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX).max(self.denied)
+    }
+
+    /// Adds a later turn of the same session: its text and steps after these, the counts
+    /// summed. The steps stay within [`MAX_STEPS`].
+    pub fn and_then(&mut self, later: Answer) {
+        let base = self.text.len();
+        self.text.push_str(&later.text);
+        self.after_tools = base + later.after_tools;
+        self.stop_reason = later.stop_reason;
+        self.usage.input += later.usage.input;
+        self.usage.output += later.usage.output;
+        self.usage.thought += later.usage.thought;
+        self.usage.cache_read += later.usage.cache_read;
+        self.denied += later.denied;
+        self.tool_calls += later.tool_calls;
+        self.changed += later.changed;
+        for step in later.steps {
+            if self.cut() {
+                break;
+            }
+            if self.steps.len() + 1 >= MAX_STEPS {
+                self.steps.push(Step::Cut);
+                break;
+            }
+            self.steps.push(step);
+        }
+    }
+
     /// The answer proper: the text after the last tool call, or all of it when that part is
     /// empty.
     pub fn final_text(&self) -> &str {

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use claumaleon_route::offload::{
-    AnswerUsage, compact_prompt, explore_prompt, message, message_events, message_rest_events,
-    message_start_event, overloaded_event,
+    AnswerFormat, AnswerUsage, compact_prompt, explore_prompt, helper_task, message,
+    message_events, message_rest_events, message_start_event, overloaded_event, read_only_agent,
 };
 use claumaleon_route::sse::Event;
 use claumaleon_route::{
@@ -156,13 +156,18 @@ impl Handler {
         }
     }
 
-    /// Hands a compaction (`kind` [`TaskKind::Compact`]) or a read-only subagent
-    /// ([`TaskKind::Subagent`]) to the offloader and answers with its text as the whole
-    /// response; `None` sends the request the usual way. An answer not ready within
-    /// [`HEADERS_WITHIN`] is streamed late (see [`Handler::late`]).
+    /// Hands a compaction (`kind` [`TaskKind::Compact`]), a read-only subagent
+    /// ([`TaskKind::Subagent`], `agent` Explore or Plan) or a background request
+    /// ([`TaskKind::Utility`], with the answer's `format`) to the offloader and answers with its
+    /// text as the whole response; `None` sends the request the usual way. An answer not ready
+    /// within [`HEADERS_WITHIN`] is streamed late (see [`Handler::late`]), but for background
+    /// requests, whose answer must be checked before anything is sent.
+    #[allow(clippy::too_many_arguments)] // the task and the request it stands for
     async fn hand_over(
         &self,
         kind: TaskKind,
+        agent: Option<&str>,
+        format: Option<AnswerFormat>,
         prompt: String,
         info: &RequestInfo,
         at_ms: u64,
@@ -170,8 +175,11 @@ impl Handler {
     ) -> Option<Response<Body>> {
         let job = OffloadJob {
             kind,
+            agent: agent.map(str::to_owned),
+            format,
             session: info.session.clone(),
             project: info.project.clone(),
+            workspace: info.workspace.clone(),
             model: info.model.clone(),
             prompt,
         };
@@ -179,7 +187,7 @@ impl Handler {
         let mut work = tokio::spawn(async move { offloader.offload(job).await });
         let answer = match tokio::time::timeout(HEADERS_WITHIN, &mut work).await {
             Ok(done) => done.ok()??,
-            Err(_) if !info.stream => work.await.ok()??,
+            Err(_) if !info.stream || kind == TaskKind::Utility => work.await.ok()??,
             Err(_) => return Some(self.late(kind, info.clone(), work, at_ms, started)),
         };
         self.account(kind, info, &answer, at_ms, started);
@@ -346,19 +354,49 @@ impl Handler {
                 config.antigravity.project_files && info.project.is_some(),
             )
             && let Some(res) = self
-                .hand_over(TaskKind::Compact, prompt, &info, at_ms, started)
+                .hand_over(TaskKind::Compact, None, None, prompt, &info, at_ms, started)
                 .await
         {
             return Ok(res.into());
         }
         // A read-only subagent needs the project to read; without one it stays.
+        if accounted && info.read_only_start && info.project.is_some() {
+            let agent = read_only_agent(info.agent.as_deref(), &bytes);
+            let wanted = match agent {
+                "Plan" => config.antigravity.plan,
+                _ => config.antigravity.explore,
+            };
+            if wanted
+                && let Ok(prompt) = explore_prompt(&bytes)
+                && let Some(res) = self
+                    .hand_over(
+                        TaskKind::Subagent,
+                        Some(agent),
+                        None,
+                        prompt,
+                        &info,
+                        at_ms,
+                        started,
+                    )
+                    .await
+            {
+                return Ok(res.into());
+            }
+        }
+        // Titles, labels and recaps whose answer format is known.
         if accounted
-            && info.read_only_start
-            && config.antigravity.explore
-            && info.project.is_some()
-            && let Ok(prompt) = explore_prompt(&bytes)
+            && config.antigravity.utility
+            && let Some(task) = helper_task(&bytes)
             && let Some(res) = self
-                .hand_over(TaskKind::Subagent, prompt, &info, at_ms, started)
+                .hand_over(
+                    TaskKind::Utility,
+                    Some(task.helper.name()),
+                    Some(task.format),
+                    task.prompt,
+                    &info,
+                    at_ms,
+                    started,
+                )
                 .await
         {
             return Ok(res.into());
@@ -540,6 +578,7 @@ mod tests {
             model: Some("claude-opus-5-5".into()),
             session: None,
             project: Some("/tmp/proj".into()),
+            workspace: Some("/tmp/proj".into()),
             kind: TaskKind::Subagent,
             stream,
             threaded: false,
@@ -611,6 +650,8 @@ mod tests {
         let res = h
             .hand_over(
                 TaskKind::Subagent,
+                None,
+                None,
                 "p".into(),
                 &info(true),
                 1,
@@ -638,6 +679,8 @@ mod tests {
         let res = h
             .hand_over(
                 TaskKind::Subagent,
+                None,
+                None,
                 "p".into(),
                 &info(true),
                 1,
@@ -654,6 +697,8 @@ mod tests {
         let res = h
             .hand_over(
                 TaskKind::Compact,
+                None,
+                None,
                 "p".into(),
                 &info(true),
                 1,
@@ -673,6 +718,8 @@ mod tests {
         assert!(
             h.hand_over(
                 TaskKind::Subagent,
+                None,
+                None,
                 "p".into(),
                 &info(true),
                 1,
@@ -685,6 +732,8 @@ mod tests {
         assert!(
             h.hand_over(
                 TaskKind::Subagent,
+                None,
+                None,
                 "p".into(),
                 &info(false),
                 1,
@@ -693,6 +742,20 @@ mod tests {
             .await
             .is_none(),
             "a response that does not stream just waits"
+        );
+        assert!(
+            h.hand_over(
+                TaskKind::Utility,
+                Some("title"),
+                None,
+                "p".into(),
+                &info(true),
+                1,
+                Instant::now()
+            )
+            .await
+            .is_none(),
+            "a background request waits even when it streams"
         );
     }
 }

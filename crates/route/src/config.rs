@@ -336,10 +336,18 @@ pub struct Antigravity {
     pub compact: bool,
     /// Consultations of the advisor tool (emulated for the subscription too).
     pub advisor: bool,
-    /// Claude Code's read-only subagents (Explore, Plan): the agent reads the project itself
-    /// and its report becomes the subagent's answer. Always with the project's files, never
-    /// changing them.
+    /// Claude Code's Explore subagents (read-only searches): the agent reads the project
+    /// itself and its report becomes the subagent's answer. Always with the project's files,
+    /// never changing them.
     pub explore: bool,
+    /// Claude Code's Plan subagents (read-only, they design an implementation plan), as
+    /// `explore`.
+    pub plan: bool,
+    /// Claude Code's background requests it knows the answer format of: session titles and
+    /// names, tool-call labels and the recap shown on coming back
+    /// ([`crate::offload::Helper`]). Never asked about; an answer not in the expected format
+    /// sends the request the usual way.
+    pub utility: bool,
     /// Run handed-over requests without asking.
     pub auto_approve: bool,
     /// Sign the agent in with the stored Gemini API key instead of the Google account it is
@@ -348,25 +356,73 @@ pub struct Antigravity {
     /// Let the agent read the project's files (Claude Code's working directory) to check
     /// facts the transcript leaves out; never to change them or run commands.
     pub project_files: bool,
-    /// The model for compaction (Antigravity's `model` session option, or a `…-latest`
+    /// The model compaction prefers (Antigravity's `model` session option, or a `…-latest`
     /// alias, see [`crate::models`]); [`DEFAULT_COMPACT`] when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_model: Option<String>,
     /// The thinking level for compaction (the `thought_level` session option).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_thought_level: Option<String>,
-    /// The model for advisor consultations; [`DEFAULT_ADVISOR`] when unset.
+    /// The model advisor consultations prefer; [`DEFAULT_ADVISOR`] when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advisor_model: Option<String>,
     /// The thinking level for advisor consultations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advisor_thought_level: Option<String>,
-    /// The model for read-only subagents; [`DEFAULT_EXPLORE`] when unset.
+    /// The model Explore subagents prefer; [`DEFAULT_EXPLORE`] when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explore_model: Option<String>,
-    /// The thinking level for read-only subagents.
+    /// The thinking level for Explore subagents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explore_thought_level: Option<String>,
+    /// The model Plan subagents prefer; [`DEFAULT_PLAN`] when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_model: Option<String>,
+    /// The thinking level for Plan subagents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_thought_level: Option<String>,
+    /// The model background requests prefer; [`DEFAULT_UTILITY`] when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utility_model: Option<String>,
+    /// The thinking level for background requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utility_thought_level: Option<String>,
+    /// The model compaction falls back to when the preferred one's limits run low;
+    /// [`DEFAULT_COMPACT_FALLBACK`] when unset, [`NO_FALLBACK`] for none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_fallback_model: Option<String>,
+    /// The thinking level for compaction's fallback model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_fallback_thought_level: Option<String>,
+    /// The model advisor consultations fall back to; [`DEFAULT_ADVISOR_FALLBACK`] when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisor_fallback_model: Option<String>,
+    /// The thinking level for the advisor's fallback model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisor_fallback_thought_level: Option<String>,
+    /// The model Explore subagents fall back to; [`DEFAULT_EXPLORE_FALLBACK`] when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explore_fallback_model: Option<String>,
+    /// The thinking level for Explore subagents' fallback model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explore_fallback_thought_level: Option<String>,
+    /// The model Plan subagents fall back to; [`DEFAULT_PLAN_FALLBACK`] when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_fallback_model: Option<String>,
+    /// The thinking level for Plan subagents' fallback model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_fallback_thought_level: Option<String>,
+    /// The model background requests fall back to; [`DEFAULT_UTILITY_FALLBACK`] when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utility_fallback_model: Option<String>,
+    /// The thinking level for background requests' fallback model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utility_fallback_thought_level: Option<String>,
+    /// A model is passed over while less than this percentage of its Antigravity limits is
+    /// left, in the five-hour or the weekly window; [`DEFAULT_MIN_LEFT`] when unset, `0` to
+    /// use the models until Antigravity refuses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_left: Option<u8>,
     /// Read for configurations written by 0.1.1 (one model for both tasks), then folded into
     /// the per-task settings by [`Config::parse`]; never written.
     #[serde(skip_serializing)]
@@ -385,21 +441,64 @@ pub struct TaskModel {
     pub thought_level: String,
 }
 
-/// Compaction's default: the latest Gemini Neon, thinking little (a summary needs speed more
-/// than deliberation, and Claude Code waits for it).
-pub const DEFAULT_COMPACT: (&str, &str) = ("gemini-neon-latest", "low");
+/// Compaction's default: the latest Claude Opus (Antigravity's own limits, which cost the user
+/// nothing else), thinking little (a summary needs speed more than deliberation, and Claude
+/// Code waits for it).
+pub const DEFAULT_COMPACT: (&str, &str) = ("claude-opus-latest", "low");
 
-/// Advisor consultations' default: the latest Gemini Neon, thinking hard.
-pub const DEFAULT_ADVISOR: (&str, &str) = ("gemini-neon-latest", "high");
+/// Advisor consultations' default: the latest Claude Opus, thinking hard.
+pub const DEFAULT_ADVISOR: (&str, &str) = ("claude-opus-latest", "high");
 
-/// Read-only subagents' default: the latest Gemini Neon, thinking hard (it searches the code
+/// Explore subagents' default: the latest Claude Opus, thinking hard (it searches the code
 /// on its own and its report is all Claude Code gets).
-pub const DEFAULT_EXPLORE: (&str, &str) = ("gemini-neon-latest", "high");
+pub const DEFAULT_EXPLORE: (&str, &str) = ("claude-opus-latest", "high");
+
+/// Plan subagents' default: the latest Claude Opus, thinking hard.
+pub const DEFAULT_PLAN: (&str, &str) = ("claude-opus-latest", "high");
+
+/// Background requests' default: the latest Claude Opus, thinking little (a title or a label
+/// needs no deliberation).
+pub const DEFAULT_UTILITY: (&str, &str) = ("claude-opus-latest", "low");
+
+/// Compaction's default fallback: the latest Gemini Neon (a separate Antigravity limit).
+pub const DEFAULT_COMPACT_FALLBACK: (&str, &str) = ("gemini-neon-latest", "low");
+
+/// Advisor consultations' default fallback: the latest Gemini Neon, thinking hard.
+pub const DEFAULT_ADVISOR_FALLBACK: (&str, &str) = ("gemini-neon-latest", "high");
+
+/// Explore subagents' default fallback: the latest Gemini Neon, thinking hard.
+pub const DEFAULT_EXPLORE_FALLBACK: (&str, &str) = ("gemini-neon-latest", "high");
+
+/// Plan subagents' default fallback: the latest Gemini Neon, thinking hard.
+pub const DEFAULT_PLAN_FALLBACK: (&str, &str) = ("gemini-neon-latest", "high");
+
+/// Background requests' default fallback: the latest Gemini Neon, thinking little.
+pub const DEFAULT_UTILITY_FALLBACK: (&str, &str) = ("gemini-neon-latest", "low");
+
+/// The fallback model that means no fallback.
+pub const NO_FALLBACK: &str = "none";
+
+/// The default for [`Antigravity::min_left`], in percent.
+pub const DEFAULT_MIN_LEFT: u8 = 15;
 
 fn task(model: &Option<String>, level: &Option<String>, default: (&str, &str)) -> TaskModel {
     TaskModel {
         model: model.clone().unwrap_or_else(|| default.0.to_owned()),
         thought_level: level.clone().unwrap_or_else(|| default.1.to_owned()),
+    }
+}
+
+fn chain(
+    preferred: TaskModel,
+    model: &Option<String>,
+    level: &Option<String>,
+    default: (&str, &str),
+) -> Vec<TaskModel> {
+    let fallback = task(model, level, default);
+    if fallback.model == NO_FALLBACK || fallback == preferred {
+        vec![preferred]
+    } else {
+        vec![preferred, fallback]
     }
 }
 
@@ -409,7 +508,62 @@ impl Antigravity {
         *self == Self::default()
     }
 
-    /// The model and thinking level for compaction.
+    /// The share of a model's limits that must be left for it to be used, as a fraction.
+    pub fn min_left_fraction(&self) -> f64 {
+        f64::from(self.min_left.unwrap_or(DEFAULT_MIN_LEFT).min(100)) / 100.0
+    }
+
+    /// Compaction's models in order of preference: the preferred one, then the fallback.
+    pub fn compact_chain(&self) -> Vec<TaskModel> {
+        chain(
+            self.compact_task(),
+            &self.compact_fallback_model,
+            &self.compact_fallback_thought_level,
+            DEFAULT_COMPACT_FALLBACK,
+        )
+    }
+
+    /// Advisor consultations' models in order of preference.
+    pub fn advisor_chain(&self) -> Vec<TaskModel> {
+        chain(
+            self.advisor_task(),
+            &self.advisor_fallback_model,
+            &self.advisor_fallback_thought_level,
+            DEFAULT_ADVISOR_FALLBACK,
+        )
+    }
+
+    /// Plan subagents' models in order of preference.
+    pub fn plan_chain(&self) -> Vec<TaskModel> {
+        chain(
+            self.plan_task(),
+            &self.plan_fallback_model,
+            &self.plan_fallback_thought_level,
+            DEFAULT_PLAN_FALLBACK,
+        )
+    }
+
+    /// Background requests' models in order of preference.
+    pub fn utility_chain(&self) -> Vec<TaskModel> {
+        chain(
+            self.utility_task(),
+            &self.utility_fallback_model,
+            &self.utility_fallback_thought_level,
+            DEFAULT_UTILITY_FALLBACK,
+        )
+    }
+
+    /// Explore subagents' models in order of preference.
+    pub fn explore_chain(&self) -> Vec<TaskModel> {
+        chain(
+            self.explore_task(),
+            &self.explore_fallback_model,
+            &self.explore_fallback_thought_level,
+            DEFAULT_EXPLORE_FALLBACK,
+        )
+    }
+
+    /// The preferred model and thinking level for compaction.
     pub fn compact_task(&self) -> TaskModel {
         task(
             &self.compact_model,
@@ -418,7 +572,7 @@ impl Antigravity {
         )
     }
 
-    /// The model and thinking level for advisor consultations.
+    /// The preferred model and thinking level for advisor consultations.
     pub fn advisor_task(&self) -> TaskModel {
         task(
             &self.advisor_model,
@@ -427,7 +581,21 @@ impl Antigravity {
         )
     }
 
-    /// The model and thinking level for read-only subagents.
+    /// The preferred model and thinking level for Plan subagents.
+    pub fn plan_task(&self) -> TaskModel {
+        task(&self.plan_model, &self.plan_thought_level, DEFAULT_PLAN)
+    }
+
+    /// The preferred model and thinking level for background requests.
+    pub fn utility_task(&self) -> TaskModel {
+        task(
+            &self.utility_model,
+            &self.utility_thought_level,
+            DEFAULT_UTILITY,
+        )
+    }
+
+    /// The preferred model and thinking level for Explore subagents.
     pub fn explore_task(&self) -> TaskModel {
         task(
             &self.explore_model,
@@ -519,6 +687,20 @@ impl Config {
             &a.advisor_thought_level,
             &a.explore_model,
             &a.explore_thought_level,
+            &a.compact_fallback_model,
+            &a.compact_fallback_thought_level,
+            &a.advisor_fallback_model,
+            &a.advisor_fallback_thought_level,
+            &a.explore_fallback_model,
+            &a.explore_fallback_thought_level,
+            &a.plan_model,
+            &a.plan_thought_level,
+            &a.plan_fallback_model,
+            &a.plan_fallback_thought_level,
+            &a.utility_model,
+            &a.utility_thought_level,
+            &a.utility_fallback_model,
+            &a.utility_fallback_thought_level,
             &a.model,
             &a.thought_level,
         ]
@@ -526,6 +708,9 @@ impl Config {
         .flatten()
         {
             check_text(value).map_err(|()| ConfigError::InvalidText("antigravity"))?;
+        }
+        if a.min_left.is_some_and(|m| m > 100) {
+            return Err(ConfigError::InvalidText("min_left"));
         }
         for target in std::iter::once(&self.default).chain(self.routes.iter().map(|r| &r.target)) {
             if let Some(id) = target.provider()
@@ -610,28 +795,89 @@ auth = "x-api-key"
     #[test]
     fn antigravity_settings_round_trip_and_are_checked() {
         let c = Config::parse(
-            "[antigravity]\ncompact = true\nauto_approve = true\nadvisor_model = \"claude-opus-latest\"\n",
+            "[antigravity]\ncompact = true\nauto_approve = true\nadvisor_model = \"gemini-carbon-latest\"\n",
         )
         .unwrap();
         assert!(c.antigravity.compact && c.antigravity.auto_approve && !c.antigravity.advisor);
         assert_eq!(
             c.antigravity.compact_task(),
             TaskModel {
-                model: "gemini-neon-latest".into(),
+                model: "claude-opus-latest".into(),
                 thought_level: "low".into()
             }
         );
-        assert_eq!(c.antigravity.advisor_task().model, "claude-opus-latest");
+        assert_eq!(c.antigravity.advisor_task().model, "gemini-carbon-latest");
         assert_eq!(c.antigravity.advisor_task().thought_level, "high");
         assert!(!c.antigravity.explore);
         assert_eq!(
             c.antigravity.explore_task(),
             TaskModel {
-                model: "gemini-neon-latest".into(),
+                model: "claude-opus-latest".into(),
                 thought_level: "high".into()
             }
         );
         assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
+
+        // Opus first, then Gemini; a fallback equal to the preferred model is not repeated.
+        let names = |chain: Vec<TaskModel>| -> Vec<String> {
+            chain
+                .into_iter()
+                .map(|t| format!("{}-{}", t.model, t.thought_level))
+                .collect()
+        };
+        assert_eq!(
+            names(c.antigravity.compact_chain()),
+            ["claude-opus-latest-low", "gemini-neon-latest-low"]
+        );
+        assert_eq!(
+            names(c.antigravity.explore_chain()),
+            ["claude-opus-latest-high", "gemini-neon-latest-high"]
+        );
+        assert_eq!(c.antigravity.min_left_fraction(), 0.15);
+        let set = Config::parse(
+            "[antigravity]\nadvisor_model = \"gemini-neon-latest\"\nexplore_fallback_model = \"none\"\ncompact_fallback_model = \"gemini-3.8-flash\"\ncompact_fallback_thought_level = \"medium\"\nmin_left = 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            names(set.antigravity.advisor_chain()),
+            ["gemini-neon-latest-high"]
+        );
+        assert_eq!(
+            names(set.antigravity.explore_chain()),
+            ["claude-opus-latest-high"]
+        );
+        assert_eq!(
+            names(set.antigravity.compact_chain()),
+            ["claude-opus-latest-low", "gemini-3.8-flash-medium"]
+        );
+        assert_eq!(set.antigravity.min_left_fraction(), 0.0);
+
+        // Plan and background requests are separate tasks with their own chains.
+        let split = Config::parse(
+            "[antigravity]\nexplore = true\nplan = true\nutility = true\nplan_fallback_model = \"none\"\nutility_model = \"gemini-3.8-flash\"\n",
+        )
+        .unwrap();
+        let a = &split.antigravity;
+        assert!(a.explore && a.plan && a.utility && !a.compact);
+        assert_eq!(names(a.plan_chain()), ["claude-opus-latest-high"]);
+        assert_eq!(
+            names(a.utility_chain()),
+            ["gemini-3.8-flash-low", "gemini-neon-latest-low"]
+        );
+        assert_eq!(Config::parse(&split.to_toml()).unwrap(), split);
+        assert_eq!(
+            names(c.antigravity.utility_chain()),
+            ["claude-opus-latest-low", "gemini-neon-latest-low"]
+        );
+        assert_eq!(
+            Config::parse("[antigravity]\nplan_model = \"a b\"\n"),
+            Err(ConfigError::InvalidText("antigravity"))
+        );
+        assert_eq!(Config::parse(&set.to_toml()).unwrap(), set);
+        assert_eq!(
+            Config::parse("[antigravity]\nmin_left = 101\n"),
+            Err(ConfigError::InvalidText("min_left"))
+        );
 
         // 0.1.1 wrote one model for both tasks.
         let old = Config::parse(

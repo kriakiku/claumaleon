@@ -66,8 +66,8 @@ fn fixture() -> Fixture {
     let secrets = Arc::new(MemoryStore::new());
     let store: Arc<dyn SecretStore> = secrets.clone();
     let routing = Arc::new(Routing::new(Config::default()));
-    let offloads = Offloads::memory(routing.clone(), Arc::new(NoAgent));
     let quotas = Quotas::new(routing.clone(), Arc::new(NoLimits));
+    let offloads = Offloads::memory(routing.clone(), Arc::new(NoAgent), Arc::new(quotas.clone()));
     let daemon = Arc::new(Daemon::new(
         routing,
         store,
@@ -108,15 +108,15 @@ fn ok(r: Response) -> Status {
     match r {
         Response::Ok(s) => s,
         Response::Usage(_) => panic!("a usage report"),
-        Response::Antigravity(_) => panic!("an antigravity report"),
         Response::Err(f) => panic!("refused: {f:?}"),
+        _ => panic!("another answer"),
     }
 }
 
 fn code(r: Response) -> ErrorCode {
     match r {
-        Response::Ok(_) | Response::Usage(_) | Response::Antigravity(_) => panic!("accepted"),
         Response::Err(f) => f.code,
+        _ => panic!("accepted"),
     }
 }
 
@@ -445,7 +445,7 @@ async fn antigravity_settings_are_stored_and_reported() {
     let st = ok(f
         .daemon
         .handle(Request::SetAntigravity {
-            settings: settings.clone(),
+            settings: Box::new(settings.clone()),
         })
         .await);
     assert_eq!(*st.antigravity, settings);
@@ -460,7 +460,9 @@ async fn antigravity_settings_are_stored_and_reported() {
     };
     match f
         .daemon
-        .handle(Request::SetAntigravity { settings: bad })
+        .handle(Request::SetAntigravity {
+            settings: Box::new(bad),
+        })
         .await
     {
         Response::Err(e) => assert_eq!(e.code, ErrorCode::InvalidConfig),
@@ -474,7 +476,7 @@ async fn antigravity_settings_are_stored_and_reported() {
     let refused = f
         .daemon
         .handle(Request::SetAntigravity {
-            settings: keyed.clone(),
+            settings: Box::new(keyed.clone()),
         })
         .await;
     assert_eq!(code(refused), ErrorCode::NoKey);
@@ -496,14 +498,20 @@ async fn antigravity_settings_are_stored_and_reported() {
     );
     let st = ok(f
         .daemon
-        .handle(Request::SetAntigravity { settings: keyed })
+        .handle(Request::SetAntigravity {
+            settings: Box::new(keyed),
+        })
         .await);
     assert!(st.antigravity.api_key);
     assert_eq!(
         code(f.daemon.handle(Request::DeleteGeminiKey).await),
         ErrorCode::InUse
     );
-    ok(f.daemon.handle(Request::SetAntigravity { settings }).await);
+    ok(f.daemon
+        .handle(Request::SetAntigravity {
+            settings: Box::new(settings),
+        })
+        .await);
     assert!(!ok(f.daemon.handle(Request::DeleteGeminiKey).await).gemini_key);
 
     let Response::Antigravity(r) = f.daemon.handle(Request::ProbeAntigravity).await else {
@@ -521,4 +529,40 @@ async fn antigravity_settings_are_stored_and_reported() {
         panic!("not a report");
     };
     assert!(r.entries.is_empty());
+}
+
+#[tokio::test]
+async fn chats_are_read_from_beside_claude_codes_settings() {
+    let f = fixture();
+    let project = f.dir.path().join("claude/projects/-Users-me-proj");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("s-1.jsonl"),
+        "{\"type\":\"user\",\"message\":{\"content\":\"Hello\"}}\n",
+    )
+    .unwrap();
+    let Response::Chats(list) = f.daemon.handle(Request::Chats { limit: None }).await else {
+        panic!("no chats")
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].last_prompt.as_deref(), Some("Hello"));
+    let Response::Chat(chat) = f
+        .daemon
+        .handle(Request::Chat {
+            session: "s-1".into(),
+            agent: None,
+        })
+        .await
+    else {
+        panic!("no chat")
+    };
+    assert_eq!(chat.transcript.items.len(), 1);
+    let missing = f
+        .daemon
+        .handle(Request::Chat {
+            session: "s-2".into(),
+            agent: None,
+        })
+        .await;
+    assert_eq!(code(missing), ErrorCode::NotFound);
 }

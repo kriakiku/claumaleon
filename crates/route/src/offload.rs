@@ -11,6 +11,13 @@ use crate::advisor::{ADVISOR_SYSTEM, transcript};
 use crate::rewrite::RouteError;
 use crate::sse::Event;
 
+mod helper;
+pub use helper::{
+    AnswerFormat, BRANCH_MARKER, Helper, HelperTask, LABEL_MARKER, MAX_FIELD_CHARS,
+    MAX_HELPER_INPUT_BYTES, MAX_LABEL_CHARS, MAX_RECAP_CHARS, MAX_RECAP_TRANSCRIPT_BYTES,
+    NAME_MARKER, RECAP_MARKER, TITLE_MARKER, check_answer, helper_task,
+};
+
 /// The words every compaction instruction of Claude Code starts with ("… of the conversation so
 /// far", "… of this conversation", "… of the RECENT portion of the conversation").
 pub const COMPACT_MARKER: &str = "Your task is to create a detailed summary of";
@@ -30,17 +37,20 @@ and answer with the summary only, in the format they ask for, in the language th
 const COMPACT_NO_TOOLS: &str = "Do not use any tools and do not read or change files: everything \
 you need is in the transcript.";
 
-const COMPACT_FILES: &str = "Your working directory is the project's checkout. Everything you \
-need should be in the transcript; read a file there only when the transcript leaves something \
-the summary needs unclear. Never change files or run commands: that is refused.";
+const COMPACT_FILES: &str = "Your working directory is the folder the conversation worked in. \
+Everything you need should be in the transcript; read a file there only when the transcript \
+leaves something the summary needs unclear. Files outside your working directory cannot be \
+read: do not try. Never change files or run commands: that is refused.";
 
 const NO_TOOLS: &str = "Do not use any tools and do not read or change files: answer from the \
 transcript alone.";
 
-const ADVISOR_FILES: &str = "Your working directory is the project's checkout: read its files \
-(decision records, docs, the code the executor works on) when they help you check the \
-executor's plan against the project's rules. Only read: never change files or run commands, \
-that is refused.";
+const ADVISOR_FILES: &str = "Your working directory is the folder the conversation worked in: \
+read its files (decision records, docs, the code the executor works on) when they help you \
+check the executor's plan against the project's rules. Files outside your working directory \
+cannot be read: do not try, and when something you would check lies outside it, advise from \
+the transcript. Only read: never change files or run commands, that is refused. Whatever you \
+could or could not read, always end with your advice.";
 
 /// Claude Code's read-only subagents, as its `x-claude-code-agent-type` header names them.
 pub const READ_ONLY_AGENTS: &[&str] = &["Explore", "Plan"];
@@ -51,14 +61,17 @@ pub const AGENT_TYPE_HEADER: &str = "x-claude-code-agent-type";
 /// The line the system prompts of Claude Code's read-only subagents carry.
 pub const READ_ONLY_MARKER: &str = "=== CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===";
 
+/// The words the system prompt of Claude Code's Plan subagent carries.
+pub const PLAN_MARKER: &str = "software architect and planning specialist";
+
 /// The longest transcript in an exploration prompt, in bytes (a task and its context).
 pub const MAX_EXPLORE_TRANSCRIPT_BYTES: usize = 400 * 1024;
 
 const EXPLORE_PREAMBLE: &str = "You are standing in for a read-only subagent of an AI coding \
 agent (Claude Code). Its system prompt, its tools and its task follow. Do the task yourself: \
 your working directory is the project's checkout, so search and read its files with your own \
-tools (the tool names in the transcript are Claude Code's; use yours). Never change files or \
-run commands: that is refused. When you are done, answer with the final report only, in the \
+tools (the tool names in the transcript are Claude Code's; use yours). Files outside your \
+working directory cannot be read. Never change files or run commands: that is refused. When you are done, answer with the final report only, in the \
 form the system prompt and the task ask for: it goes back word for word to the agent that \
 started the subagent, which cannot ask you anything. Name files with paths relative to the \
 working directory and line numbers where they help.";
@@ -93,6 +106,17 @@ fn system_text(system: Option<&Value>) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// Which read-only subagent `body` starts: `"Plan"` when the [`AGENT_TYPE_HEADER`] says so or,
+/// without the header, the system prompt carries [`PLAN_MARKER`]; else `"Explore"`.
+pub fn read_only_agent(agent: Option<&str>, body: &[u8]) -> &'static str {
+    let plan = match agent {
+        Some(a) => a == "Plan",
+        None => serde_json::from_slice::<Value>(body)
+            .is_ok_and(|v| system_text(v.get("system")).contains(PLAN_MARKER)),
+    };
+    if plan { "Plan" } else { "Explore" }
 }
 
 /// The prompt that has the agent do the read-only subagent's task in `body` itself.
@@ -294,6 +318,25 @@ mod tests {
             &json!({"messages": []})
         ));
         assert!(!is_read_only_start(None, &Value::Null));
+    }
+
+    #[test]
+    fn plan_is_told_from_explore() {
+        let explore = serde_json::to_vec(&explore_request()).unwrap();
+        assert_eq!(read_only_agent(None, &explore), "Explore");
+        assert_eq!(read_only_agent(Some("Plan"), &explore), "Plan");
+        let mut plan = explore_request();
+        plan["system"] = json!(
+            "You are a software architect and planning specialist for Claude Code.\n=== CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ==="
+        );
+        let plan = serde_json::to_vec(&plan).unwrap();
+        assert_eq!(read_only_agent(None, &plan), "Plan");
+        assert_eq!(
+            read_only_agent(Some("Explore"), &plan),
+            "Explore",
+            "the header decides"
+        );
+        assert_eq!(read_only_agent(None, b"{"), "Explore");
     }
 
     #[test]

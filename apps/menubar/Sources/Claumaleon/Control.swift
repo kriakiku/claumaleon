@@ -91,6 +91,8 @@ private struct ResponseFrame: Decodable {
     let status: DaemonStatus?
     let usage: UsageReport?
     let antigravity: AntigravityReport?
+    let chats: [ChatSummary]?
+    let chat: ChatDetail?
     let error: Failure?
 }
 
@@ -132,6 +134,8 @@ enum ControlRequest: Sendable {
     case signOutAntigravity
     case setGeminiKey(String)
     case deleteGeminiKey
+    case chats(limit: Int)
+    case chat(session: String, agent: String?)
 
     var json: [String: Any] {
         var frame: [String: Any] = ["v": protocolVersion]
@@ -186,6 +190,13 @@ enum ControlRequest: Sendable {
             frame["key"] = key
         case .deleteGeminiKey:
             frame["op"] = "delete_gemini_key"
+        case .chats(let limit):
+            frame["op"] = "chats"
+            frame["limit"] = limit
+        case .chat(let session, let agent):
+            frame["op"] = "chat"
+            frame["session"] = session
+            if let agent { frame["agent"] = agent }
         }
         return frame
     }
@@ -240,6 +251,21 @@ struct ControlClient: Sendable {
         throw ControlError.malformed
     }
 
+    /// Claude Code's chats, most recent first. Blocks; call off the main actor.
+    func chats(limit: Int) throws -> [ChatSummary] {
+        let frame = try send(.chats(limit: limit), timeout: 15)
+        if frame.ok, let chats = frame.chats { return chats }
+        throw ControlError.malformed
+    }
+
+    /// A chat with its subagents and the transcript of the chat or of `agent`. Blocks; call
+    /// off the main actor.
+    func chat(session: String, agent: String?) throws -> ChatDetail {
+        let frame = try send(.chat(session: session, agent: agent), timeout: 15)
+        if frame.ok, let chat = frame.chat { return chat }
+        throw ControlError.malformed
+    }
+
     private func send(_ request: ControlRequest, timeout: Int = 5) throws -> ResponseFrame {
         var payload = try JSONSerialization.data(withJSONObject: request.json)
         payload.append(0x0A)
@@ -289,8 +315,9 @@ struct ControlClient: Sendable {
         while true {
             let n = read(fd, &chunk, chunk.count)
             guard n > 0 else { throw ControlError.io }
+            let start = out.endIndex
             out.append(contentsOf: chunk[0..<n])
-            if let newline = out.firstIndex(of: 0x0A) { return out.prefix(upTo: newline) }
+            if let newline = out[start...].firstIndex(of: 0x0A) { return out.prefix(upTo: newline) }
             guard out.count <= maxResponse else { throw ControlError.malformed }
         }
     }

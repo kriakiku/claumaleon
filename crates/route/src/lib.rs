@@ -19,10 +19,12 @@ pub use beta::{
     MESSAGE_THREADS_BETA, filter_betas, is_claude_code_beta, is_threaded, threads_refusal,
 };
 pub use config::{
-    AdvisorMode, Antigravity, AuthScheme, Config, ConfigError, DEFAULT_ADVISOR, DEFAULT_COMPACT,
-    DEFAULT_EXPLORE, MAX_CONFIG_BYTES, MAX_LIST, MAX_MODEL_RENAMES, MAX_PRICE_PERCENT,
-    MAX_PROVIDER_ID, MAX_PROVIDERS, MAX_ROUTES, MAX_TEXT, ModelPattern, Provider, ProviderId,
-    Route, Target, TaskModel,
+    AdvisorMode, Antigravity, AuthScheme, Config, ConfigError, DEFAULT_ADVISOR,
+    DEFAULT_ADVISOR_FALLBACK, DEFAULT_COMPACT, DEFAULT_COMPACT_FALLBACK, DEFAULT_EXPLORE,
+    DEFAULT_EXPLORE_FALLBACK, DEFAULT_MIN_LEFT, DEFAULT_PLAN, DEFAULT_PLAN_FALLBACK,
+    DEFAULT_UTILITY, DEFAULT_UTILITY_FALLBACK, MAX_CONFIG_BYTES, MAX_LIST, MAX_MODEL_RENAMES,
+    MAX_PRICE_PERCENT, MAX_PROVIDER_ID, MAX_PROVIDERS, MAX_ROUTES, MAX_TEXT, ModelPattern,
+    NO_FALLBACK, Provider, ProviderId, Route, Target, TaskModel,
 };
 pub use rewrite::{
     ANTHROPIC_HOST, Credential, MAX_BODY_BYTES, RouteError, Routed, credential, emulate_advisor,

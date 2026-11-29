@@ -34,7 +34,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "claumaleon-acp"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -44,10 +44,11 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-control"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "claumaleon-acp",
  "claumaleon-route",
+ "claumaleon-transcript",
  "claumaleon-usage",
  "serde",
  "serde_json",
@@ -62,6 +63,7 @@ dependencies = [
  "claumaleon-acp",
  "claumaleon-control",
  "claumaleon-route",
+ "claumaleon-transcript",
  "claumaleon-usage",
  "http",
  "libfuzzer-sys",
@@ -70,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-route"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "http",
  "serde",
@@ -80,8 +82,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "claumaleon-transcript"
+version = "0.1.8"
+dependencies = [
+ "claumaleon-usage",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "claumaleon-usage"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "claumaleon-route",
  "http",

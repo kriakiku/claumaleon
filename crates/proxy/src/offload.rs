@@ -1,6 +1,7 @@
 //! Requests handed to another agent instead of their target (Antigravity in claumaleon): the
 //! proxy turns them into one prompt, the [`Offloader`] decides whether and how it runs.
 
+use claumaleon_route::offload::AnswerFormat;
 use claumaleon_usage::{TaskKind, Tokens};
 
 /// The target name usage records of handed-over requests carry.
@@ -9,13 +10,24 @@ pub const OFFLOAD_TARGET: &str = "antigravity";
 /// A task for the agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffloadJob {
-    /// [`TaskKind::Compact`], [`TaskKind::Advisor`] or [`TaskKind::Subagent`] (a read-only
-    /// subagent, which always reads the project).
+    /// [`TaskKind::Compact`], [`TaskKind::Advisor`], [`TaskKind::Subagent`] (a read-only
+    /// subagent, which always reads the project) or [`TaskKind::Utility`] (one of Claude
+    /// Code's background requests, `claumaleon_route::offload::Helper`).
     pub kind: TaskKind,
+    /// Which one: `Explore` or `Plan` for subagents, the helper's name (`title`, `label`, …)
+    /// for background requests.
+    pub agent: Option<String>,
+    /// What the answer must look like ([`claumaleon_route::offload::check_answer`]), for
+    /// background requests; the answer given back is the checked one.
+    pub format: Option<AnswerFormat>,
     /// Claude Code's session.
     pub session: Option<String>,
     /// The project the system prompt names.
     pub project: Option<String>,
+    /// The directory the whole conversation worked in (`claumaleon_usage::RequestInfo`'s
+    /// `workspace`): what compaction and the advisor may read, as the chat may have moved
+    /// between checkouts since it started.
+    pub workspace: Option<String>,
     /// The model Claude Code asked for (the advisor's model for consultations).
     pub model: Option<String>,
     /// Everything the agent gets.

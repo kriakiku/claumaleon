@@ -589,6 +589,130 @@ async fn hands_read_only_subagents_to_antigravity() {
 }
 
 #[tokio::test]
+async fn plan_subagents_follow_their_own_switch() {
+    let off = fake(Some("1. Split the parser."));
+    let s = setup_full(
+        "relay",
+        "[antigravity]\nexplore = true",
+        "",
+        plain,
+        off.clone(),
+    )
+    .await;
+    put_key(&s).await;
+    let res = explore_request(&s.client, "Plan").send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), SSE, "plan is off");
+    assert!(off.jobs.lock().unwrap().is_empty());
+
+    let off = fake(Some("1. Split the parser."));
+    let s = setup_full(
+        "relay",
+        "[antigravity]\nplan = true",
+        "",
+        plain,
+        off.clone(),
+    )
+    .await;
+    put_key(&s).await;
+    let res = explore_request(&s.client, "Plan").send().await.unwrap();
+    assert!(res.text().await.unwrap().contains("Split the parser"));
+    let jobs = off.jobs.lock().unwrap().clone();
+    assert_eq!(
+        (jobs[0].kind, jobs[0].agent.as_deref()),
+        (TaskKind::Subagent, Some("Plan"))
+    );
+    let res = explore_request(&s.client, "Explore").send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), SSE, "explore is off");
+}
+
+fn title_request(client: &reqwest::Client) -> reqwest::RequestBuilder {
+    let body = serde_json::json!({
+        "model": "claude-haiku-5",
+        "max_tokens": 512,
+        "system": [{"type": "text", "text": "You are naming a coding session so the user can pick it out of a long list of sessions. Return JSON with a single \"title\" field."}],
+        "messages": [{"role": "user", "content": "<session>\nfix the flaky parser test\n</session>"}],
+        "output_config": {"format": {"type": "json_schema", "schema": {"type": "object",
+            "properties": {"title": {"type": "string"}}, "required": ["title"], "additionalProperties": false}}},
+    });
+    client
+        .post("https://api.anthropic.com/v1/messages?beta=true")
+        .header("authorization", "Bearer sk-ant-oat01-test")
+        .header("content-type", "application/json")
+        .body(body.to_string())
+}
+
+#[tokio::test]
+async fn hands_known_background_requests_to_antigravity() {
+    let off = fake(Some(r#"{"title":"Flaky parser test"}"#));
+    let mut s = setup_full(
+        "relay",
+        "[antigravity]\nutility = true",
+        "",
+        plain,
+        off.clone(),
+    )
+    .await;
+    put_key(&s).await;
+    let res = title_request(&s.client).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        body["content"],
+        serde_json::json!([{"type": "text", "text": "{\"title\":\"Flaky parser test\"}"}])
+    );
+    assert!(
+        s.seen.lock().unwrap().is_empty(),
+        "the provider got nothing"
+    );
+    let jobs = off.jobs.lock().unwrap().clone();
+    assert_eq!(
+        (jobs[0].kind, jobs[0].agent.as_deref()),
+        (TaskKind::Utility, Some("title"))
+    );
+    assert!(jobs[0].format.is_some());
+    assert!(jobs[0].prompt.contains("fix the flaky parser test"));
+    let record = s.usage.recv().await.unwrap();
+    assert_eq!(
+        (record.target.as_str(), record.kind),
+        ("antigravity", TaskKind::Utility)
+    );
+
+    // An unknown background request (a classifier) goes the usual way.
+    let other = serde_json::json!({
+        "model": "claude-haiku-5",
+        "system": "Your task is to process Bash commands that an AI coding agent wants to run.",
+        "messages": [{"role": "user", "content": "Command: git status"}],
+    });
+    let res = s
+        .client
+        .post("https://api.anthropic.com/v1/messages")
+        .header("authorization", "Bearer sk-ant-oat01-test")
+        .header("content-type", "application/json")
+        .body(other.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(off.jobs.lock().unwrap().len(), 1);
+    assert_eq!(s.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn background_requests_go_the_usual_way_when_antigravity_fails_or_is_off() {
+    for (settings, answer) in [
+        ("[antigravity]\nutility = true", None),
+        ("[antigravity]\ncompact = true", Some("never")),
+    ] {
+        let off = fake(answer);
+        let s = setup_full("relay", settings, "", plain, off.clone()).await;
+        put_key(&s).await;
+        let res = title_request(&s.client).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(s.seen.lock().unwrap().len(), 1, "{settings}");
+    }
+}
+
+#[tokio::test]
 async fn read_only_subagents_stay_when_explore_is_off() {
     let off = fake(Some("never"));
     let s = setup_full(

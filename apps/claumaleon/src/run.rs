@@ -78,21 +78,22 @@ pub async fn run(paths: &Paths, listen: SocketAddr) -> Result<()> {
         move || UsageLog::open(path, now_ms())
     })
     .await?;
+    let quotas = Quotas::new(
+        routing.clone(),
+        Arc::new(crate::limits::Reader::new(routing.clone())?),
+    );
     let offloads = tokio::task::spawn_blocking({
         let routing = routing.clone();
+        let limits = Arc::new(quotas.clone());
         let agent = Arc::new(AgyAgent::new(
             paths.antigravity_workspace.clone(),
             secrets.clone(),
         ));
         let path = paths.antigravity.clone();
-        move || Offloads::open(routing, agent, path)
+        move || Offloads::open(routing, agent, limits, path)
     })
     .await?;
     let offloader: Arc<dyn Offloader> = Arc::new(offloads.clone());
-    let quotas = Quotas::new(
-        routing.clone(),
-        Arc::new(crate::limits::Reader::new(routing.clone())?),
-    );
     let daemon = Arc::new(Daemon::new(
         routing.clone(),
         secrets.clone(),

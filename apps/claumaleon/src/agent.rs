@@ -32,6 +32,13 @@ const KNOWN: &[&str] = &[
 /// What `agy` prints as its answer when the model call failed (the turn still "ends").
 const EXECUTOR_ERROR: &str = "⚠ agent executor error";
 
+/// Sent once in the same session when the agent ended its turn with no answer after tool
+/// calls that got nothing (a read outside its directory is refused): it often gives up there.
+const ANSWER_NOW: &str = "Some of your tool calls were refused or failed: you can read only \
+files inside your working directory, and you cannot change anything. Do not try those calls \
+again. Answer now, from the transcript and whatever you could read, in the form the task asks \
+for.";
+
 /// The session mode that asks before every edit and command (which the client refuses).
 const SAFE_MODE: &str = "default";
 
@@ -223,13 +230,17 @@ impl AgyAgent {
         let offered = choices(&session, "model");
         let model = models::resolve(&task.model, offered.iter().map(|m| m.value.as_str()))
             .ok_or_else(|| format!("Antigravity offers no model for {}", task.model))?;
-        let level = &task.thought_level;
+        let mut level = task.thought_level.as_str();
         c.set_option(&session.id, "model", &model)
             .await
             .map_err(|e| format!("model {model}: {}", explain(&e)))?;
-        c.set_option(&session.id, "thought_level", level)
-            .await
-            .map_err(|e| format!("thinking level {level}: {}", explain(&e)))?;
+        let mut set = c.set_option(&session.id, "thought_level", level).await;
+        // Claude models think up to `high`; `xhigh` is Gemini's (a fallback may share it).
+        if set.is_err() && level == "xhigh" {
+            level = "high";
+            set = c.set_option(&session.id, "thought_level", level).await;
+        }
+        set.map_err(|e| format!("thinking level {level}: {}", explain(&e)))?;
         // The user's agy may default to a mode that edits or runs commands without asking.
         if session.current("mode").is_some_and(|m| m != SAFE_MODE) {
             c.set_option(&session.id, "mode", SAFE_MODE)
@@ -245,10 +256,27 @@ impl AgyAgent {
                 show(steps.to_vec());
             }
         };
-        let answer = c
+        let mut answer = c
             .prompt_observed(&session.id, prompt, Some(&mut observe))
             .await
             .map_err(|e| explain(&e))?;
+        if answers_nothing(&answer) {
+            let before = answer.steps.clone();
+            let mut shown: Option<Instant> = None;
+            let mut observe_more = |steps: &[Step]| {
+                if shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
+                    shown = Some(Instant::now());
+                    let mut all = before.clone();
+                    all.extend_from_slice(steps);
+                    progress(all);
+                }
+            };
+            let more = c
+                .prompt_observed(&session.id, ANSWER_NOW, Some(&mut observe_more))
+                .await
+                .map_err(|e| explain(&e))?;
+            answer.and_then(more);
+        }
         progress(answer.steps.clone());
         let _ = c.close(&session.id).await;
         let model = format!("{model}-{level}");
@@ -267,10 +295,12 @@ impl AgyAgent {
                 error.chars().take(300).collect::<String>()
             ));
         }
-        if text.trim().is_empty() && answer.denied > 0 {
+        if text.trim().is_empty() && answer.blocked() > 0 {
             return Err(format!(
-                "the agent tried {} tool call(s), all refused, and answered nothing",
-                answer.denied
+                "the agent answered nothing, even when asked again; {} of its {} tool call(s) \
+                 were refused or failed (it can read only inside its working directory)",
+                answer.blocked(),
+                answer.tool_calls.max(answer.blocked())
             ));
         }
         Ok(AgentAnswer {
@@ -341,6 +371,13 @@ impl AgyAgent {
     }
 }
 
+/// Whether a turn ended with no answer after tool calls that got nothing (and changed
+/// nothing, and is not `agy`'s error): worth asking once more.
+fn answers_nothing(answer: &claumaleon_acp::Answer) -> bool {
+    let text = answer.final_text().trim();
+    text.is_empty() && answer.changed == 0 && answer.blocked() > 0
+}
+
 #[async_trait::async_trait]
 impl Agent for AgyAgent {
     async fn run(
@@ -381,5 +418,41 @@ impl Agent for AgyAgent {
         };
         state.checked_ms = crate::run::now_ms();
         state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use claumaleon_acp::Answer;
+
+    fn read(status: &str, denied: bool) -> Step {
+        Step::Tool {
+            id: "1".into(),
+            title: "File ../hallway/docs/QUESTIONS.md".into(),
+            kind: "read".into(),
+            status: status.into(),
+            paths: Vec::new(),
+            denied,
+        }
+    }
+
+    #[test]
+    fn an_agent_stopped_by_refused_reads_is_asked_again() {
+        let mut given_up = Answer::default();
+        given_up.denied = 1;
+        given_up.tool_calls = 4;
+        given_up.steps = vec![read("failed", true), read("failed", false)];
+        assert!(answers_nothing(&given_up));
+        let mut answered = given_up.clone();
+        answered.text = "Advice.".into();
+        assert!(!answers_nothing(&answered));
+        let mut changed = given_up.clone();
+        changed.changed = 1;
+        assert!(!answers_nothing(&changed), "its answer is not used anyway");
+        let mut silent = given_up;
+        silent.steps = vec![read("completed", false)];
+        silent.denied = 0;
+        assert!(!answers_nothing(&silent), "nothing got in its way");
     }
 }

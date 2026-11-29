@@ -596,8 +596,11 @@ impl Emulation {
         let started = Instant::now();
         let job = OffloadJob {
             kind: TaskKind::Advisor,
+            agent: None,
+            format: None,
             session: self.pending.info.session.clone(),
             project: self.pending.info.project.clone(),
+            workspace: self.pending.info.workspace.clone(),
             model: Some(self.spec.model.clone()),
             prompt,
         };

@@ -14,6 +14,9 @@
 - The dotfiles mitmproxy setup (`claude-mode`, `claude-proxy` LaunchAgent) removed; claumaleon replaces it.
 - Compaction and advisor consultations handed to Antigravity (`agy acp`), with approval, auto-approve and a history in the app.
 - Explore and Plan subagents handed to Antigravity; the Claude subscription's and Antigravity's limits in the app, menu and CLI.
+- Antigravity tasks on Claude Opus first, Gemini Neon when Opus's limits run low, the usual target when both do.
+- Plan subagents switched apart from Explore; Claude Code's titles, session names, tool labels and recaps handed to Antigravity with checked answers; the settings window as a regular app window (Dock, full screen).
+- Chats tab: Claude Code's chats, their subagents and workflow runs, and everything each said and did.
 
 ## Stage 2: models
 

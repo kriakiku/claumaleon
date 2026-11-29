@@ -66,6 +66,17 @@ enum Command {
     /// (`agy acp`), and
     /// approve or refuse them; without a subcommand, the settings and the history.
     Antigravity(AntigravityArgs),
+    /// Claude Code's chats, most recent first; with a session, its subagents and transcript.
+    Chats {
+        /// Show this chat.
+        session: Option<String>,
+        /// Show this subagent of the chat instead.
+        #[arg(long, requires = "session")]
+        agent: Option<String>,
+        /// List at most this many chats.
+        #[arg(long)]
+        limit: Option<u32>,
+    },
     /// Token usage and estimated cost by provider, model, kind of task and chat.
     Usage {
         /// The period, in hours back from now.
@@ -92,10 +103,16 @@ struct AntigravitySet {
     /// Hand advisor consultations over: `on` or `off`.
     #[arg(long, value_parser = ["on", "off"])]
     advisor: Option<String>,
-    /// Hand read-only subagents (Explore, Plan) over; they always read the project's
-    /// files: `on` or `off`.
+    /// Hand Explore subagents over; they always read the project's files: `on` or `off`.
     #[arg(long, value_parser = ["on", "off"])]
     explore: Option<String>,
+    /// Hand Plan subagents over; they always read the project's files: `on` or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    plan: Option<String>,
+    /// Hand Claude Code's titles, labels and recaps over (never asked about; an answer in
+    /// the wrong format goes the usual way): `on` or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    utility: Option<String>,
     /// Run handed-over requests without asking: `on` or `off`.
     #[arg(long, value_parser = ["on", "off"])]
     auto_approve: Option<String>,
@@ -105,27 +122,77 @@ struct AntigravitySet {
     /// Let Antigravity read (only read) the project's files: `on` or `off`.
     #[arg(long, value_parser = ["on", "off"])]
     project_files: Option<String>,
-    /// The model for compaction (see `probe --all`), or a `…-latest` alias such as
-    /// `gemini-neon-latest`; `default` for gemini-neon-latest.
+    /// The model compaction prefers (see `probe --all`), or a `…-latest` alias such as
+    /// `gemini-neon-latest`; `default` for claude-opus-latest.
     #[arg(long)]
     compact_model: Option<String>,
     /// The thinking level for compaction; `default` for low.
     #[arg(long)]
     compact_thinking: Option<String>,
-    /// The model for advisor consultations, or an alias such as `claude-opus-latest`;
-    /// `default` for gemini-neon-latest.
+    /// The model advisor consultations prefer, or an alias such as `gemini-carbon-latest`;
+    /// `default` for claude-opus-latest.
     #[arg(long)]
     advisor_model: Option<String>,
     /// The thinking level for advisor consultations; `default` for high.
     #[arg(long)]
     advisor_thinking: Option<String>,
-    /// The model for read-only subagents, or an alias such as `gemini-carbon-latest`;
-    /// `default` for gemini-neon-latest.
+    /// The model Explore subagents prefer, or an alias such as `gemini-carbon-latest`;
+    /// `default` for claude-opus-latest.
     #[arg(long)]
     explore_model: Option<String>,
-    /// The thinking level for read-only subagents; `default` for high.
+    /// The thinking level for Explore subagents; `default` for high.
     #[arg(long)]
     explore_thinking: Option<String>,
+    /// The model Plan subagents prefer; `default` for claude-opus-latest.
+    #[arg(long)]
+    plan_model: Option<String>,
+    /// The thinking level for Plan subagents; `default` for high.
+    #[arg(long)]
+    plan_thinking: Option<String>,
+    /// The model titles, labels and recaps prefer; `default` for claude-opus-latest.
+    #[arg(long)]
+    utility_model: Option<String>,
+    /// The thinking level for titles, labels and recaps; `default` for low.
+    #[arg(long)]
+    utility_thinking: Option<String>,
+    /// The model compaction falls back to when the preferred one's limits run low; `none`
+    /// for no fallback, `default` for gemini-neon-latest.
+    #[arg(long)]
+    compact_fallback_model: Option<String>,
+    /// The thinking level for compaction's fallback; `default` for low.
+    #[arg(long)]
+    compact_fallback_thinking: Option<String>,
+    /// The model advisor consultations fall back to; `none` or `default`
+    /// (gemini-neon-latest).
+    #[arg(long)]
+    advisor_fallback_model: Option<String>,
+    /// The thinking level for the advisor's fallback; `default` for high.
+    #[arg(long)]
+    advisor_fallback_thinking: Option<String>,
+    /// The model Explore subagents fall back to; `none` or `default`
+    /// (gemini-neon-latest).
+    #[arg(long)]
+    explore_fallback_model: Option<String>,
+    /// The thinking level for Explore subagents' fallback; `default` for high.
+    #[arg(long)]
+    explore_fallback_thinking: Option<String>,
+    /// The model Plan subagents fall back to; `none` or `default` (gemini-neon-latest).
+    #[arg(long)]
+    plan_fallback_model: Option<String>,
+    /// The thinking level for Plan subagents' fallback; `default` for high.
+    #[arg(long)]
+    plan_fallback_thinking: Option<String>,
+    /// The model titles, labels and recaps fall back to; `none` or `default`
+    /// (gemini-neon-latest).
+    #[arg(long)]
+    utility_fallback_model: Option<String>,
+    /// The thinking level for their fallback; `default` for low.
+    #[arg(long)]
+    utility_fallback_thinking: Option<String>,
+    /// Pass a model over while less than this percentage of its Antigravity limits is left
+    /// (5-hour or weekly); `default` for 15, `0` to use it until Antigravity refuses.
+    #[arg(long)]
+    min_left: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -253,6 +320,11 @@ fn main() -> Result<()> {
             Command::Claude { state } => client::connect_claude(&paths, state == "on").await,
             Command::Antigravity(a) => client::antigravity(&paths, a).await,
             Command::Usage { hours } => client::usage(&paths, hours).await,
+            Command::Chats {
+                session,
+                agent,
+                limit,
+            } => client::chats(&paths, session, agent, limit).await,
         }
     })
 }

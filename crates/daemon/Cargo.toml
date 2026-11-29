@@ -12,6 +12,7 @@ claumaleon-proxy.workspace = true
 claumaleon-route.workspace = true
 claumaleon-secrets.workspace = true
 claumaleon-usage.workspace = true
+claumaleon-transcript.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

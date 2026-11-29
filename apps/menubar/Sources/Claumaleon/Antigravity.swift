@@ -1,6 +1,5 @@
-// Handing Claude Code's compaction, advisor and read-only subagent requests to Antigravity
-// (`agy acp`): the
-// settings, the history of what went there, and approving or refusing what waits.
+// Handing Claude Code's compaction, advisor, Explore and Plan subagent and background
+// (titles, labels, recaps) requests to Antigravity (`agy acp`): the settings, the history of what went there, and approving or refusing what waits.
 
 import SwiftUI
 
@@ -8,8 +7,13 @@ import SwiftUI
 struct AntigravitySettings: Codable, Hashable, Sendable {
     var compact = false
     var advisor = false
-    /// Read-only subagents (Explore, Plan); they always read the project's files.
+    /// Explore subagents; they always read the project's files.
     var explore = false
+    /// Plan subagents, as Explore.
+    var plan = false
+    /// Claude Code's titles, labels and recaps; never asked about, an answer in the wrong
+    /// format goes the usual way.
+    var utility = false
     var autoApprove = false
     /// Sign in with the stored Gemini API key instead of the Google account.
     var apiKey = false
@@ -23,14 +27,43 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
     var advisorThoughtLevel: String?
     var exploreModel: String?
     var exploreThoughtLevel: String?
+    var planModel: String?
+    var planThoughtLevel: String?
+    var utilityModel: String?
+    var utilityThoughtLevel: String?
+    /// The model each task falls back to when the preferred one's limits run low; nil: the
+    /// default, `noFallback`: none.
+    var compactFallbackModel: String?
+    var compactFallbackThoughtLevel: String?
+    var advisorFallbackModel: String?
+    var advisorFallbackThoughtLevel: String?
+    var exploreFallbackModel: String?
+    var exploreFallbackThoughtLevel: String?
+    var planFallbackModel: String?
+    var planFallbackThoughtLevel: String?
+    var utilityFallbackModel: String?
+    var utilityFallbackThoughtLevel: String?
+    /// A model is passed over below this percentage of its Antigravity limits left (5-hour or
+    /// weekly); nil: `defaultMinLeft`.
+    var minLeft: Int?
 
-    /// crates/route `DEFAULT_COMPACT` / `DEFAULT_ADVISOR` / `DEFAULT_EXPLORE`.
-    static let defaultCompact = (model: "gemini-neon-latest", level: "low")
-    static let defaultAdvisor = (model: "gemini-neon-latest", level: "high")
-    static let defaultExplore = (model: "gemini-neon-latest", level: "high")
+    /// crates/route `DEFAULT_COMPACT` / `DEFAULT_ADVISOR` / `DEFAULT_EXPLORE` and their
+    /// `…_FALLBACK`s, `NO_FALLBACK`, `DEFAULT_MIN_LEFT`.
+    static let defaultCompact = (model: "claude-opus-latest", level: "low")
+    static let defaultAdvisor = (model: "claude-opus-latest", level: "high")
+    static let defaultExplore = (model: "claude-opus-latest", level: "high")
+    static let defaultPlan = (model: "claude-opus-latest", level: "high")
+    static let defaultUtility = (model: "claude-opus-latest", level: "low")
+    static let defaultCompactFallback = (model: "gemini-neon-latest", level: "low")
+    static let defaultAdvisorFallback = (model: "gemini-neon-latest", level: "high")
+    static let defaultExploreFallback = (model: "gemini-neon-latest", level: "high")
+    static let defaultPlanFallback = (model: "gemini-neon-latest", level: "high")
+    static let defaultUtilityFallback = (model: "gemini-neon-latest", level: "low")
+    static let noFallback = "none"
+    static let defaultMinLeft = 15
 
     enum CodingKeys: String, CodingKey {
-        case compact, advisor, explore
+        case compact, advisor, explore, plan, utility
         case autoApprove = "auto_approve"
         case apiKey = "api_key"
         case projectFiles = "project_files"
@@ -40,6 +73,21 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         case advisorThoughtLevel = "advisor_thought_level"
         case exploreModel = "explore_model"
         case exploreThoughtLevel = "explore_thought_level"
+        case compactFallbackModel = "compact_fallback_model"
+        case compactFallbackThoughtLevel = "compact_fallback_thought_level"
+        case advisorFallbackModel = "advisor_fallback_model"
+        case advisorFallbackThoughtLevel = "advisor_fallback_thought_level"
+        case exploreFallbackModel = "explore_fallback_model"
+        case exploreFallbackThoughtLevel = "explore_fallback_thought_level"
+        case planModel = "plan_model"
+        case planThoughtLevel = "plan_thought_level"
+        case utilityModel = "utility_model"
+        case utilityThoughtLevel = "utility_thought_level"
+        case planFallbackModel = "plan_fallback_model"
+        case planFallbackThoughtLevel = "plan_fallback_thought_level"
+        case utilityFallbackModel = "utility_fallback_model"
+        case utilityFallbackThoughtLevel = "utility_fallback_thought_level"
+        case minLeft = "min_left"
     }
 
     init() {}
@@ -58,11 +106,29 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         advisorThoughtLevel = try c.decodeIfPresent(String.self, forKey: .advisorThoughtLevel)
         exploreModel = try c.decodeIfPresent(String.self, forKey: .exploreModel)
         exploreThoughtLevel = try c.decodeIfPresent(String.self, forKey: .exploreThoughtLevel)
+        compactFallbackModel = try c.decodeIfPresent(String.self, forKey: .compactFallbackModel)
+        compactFallbackThoughtLevel = try c.decodeIfPresent(String.self, forKey: .compactFallbackThoughtLevel)
+        advisorFallbackModel = try c.decodeIfPresent(String.self, forKey: .advisorFallbackModel)
+        advisorFallbackThoughtLevel = try c.decodeIfPresent(String.self, forKey: .advisorFallbackThoughtLevel)
+        exploreFallbackModel = try c.decodeIfPresent(String.self, forKey: .exploreFallbackModel)
+        exploreFallbackThoughtLevel = try c.decodeIfPresent(String.self, forKey: .exploreFallbackThoughtLevel)
+        plan = try c.decodeIfPresent(Bool.self, forKey: .plan) ?? false
+        utility = try c.decodeIfPresent(Bool.self, forKey: .utility) ?? false
+        planModel = try c.decodeIfPresent(String.self, forKey: .planModel)
+        planThoughtLevel = try c.decodeIfPresent(String.self, forKey: .planThoughtLevel)
+        utilityModel = try c.decodeIfPresent(String.self, forKey: .utilityModel)
+        utilityThoughtLevel = try c.decodeIfPresent(String.self, forKey: .utilityThoughtLevel)
+        planFallbackModel = try c.decodeIfPresent(String.self, forKey: .planFallbackModel)
+        planFallbackThoughtLevel = try c.decodeIfPresent(String.self, forKey: .planFallbackThoughtLevel)
+        utilityFallbackModel = try c.decodeIfPresent(String.self, forKey: .utilityFallbackModel)
+        utilityFallbackThoughtLevel = try c.decodeIfPresent(String.self, forKey: .utilityFallbackThoughtLevel)
+        minLeft = try c.decodeIfPresent(Int.self, forKey: .minLeft)
     }
 
     var json: [String: Any] {
         var out: [String: Any] = [
-            "compact": compact, "advisor": advisor, "explore": explore, "auto_approve": autoApprove,
+            "compact": compact, "advisor": advisor, "explore": explore, "plan": plan,
+            "utility": utility, "auto_approve": autoApprove,
             "api_key": apiKey,
             "project_files": projectFiles,
         ]
@@ -72,11 +138,26 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         if let advisorThoughtLevel { out["advisor_thought_level"] = advisorThoughtLevel }
         if let exploreModel { out["explore_model"] = exploreModel }
         if let exploreThoughtLevel { out["explore_thought_level"] = exploreThoughtLevel }
+        if let compactFallbackModel { out["compact_fallback_model"] = compactFallbackModel }
+        if let compactFallbackThoughtLevel { out["compact_fallback_thought_level"] = compactFallbackThoughtLevel }
+        if let advisorFallbackModel { out["advisor_fallback_model"] = advisorFallbackModel }
+        if let advisorFallbackThoughtLevel { out["advisor_fallback_thought_level"] = advisorFallbackThoughtLevel }
+        if let exploreFallbackModel { out["explore_fallback_model"] = exploreFallbackModel }
+        if let exploreFallbackThoughtLevel { out["explore_fallback_thought_level"] = exploreFallbackThoughtLevel }
+        if let planModel { out["plan_model"] = planModel }
+        if let planThoughtLevel { out["plan_thought_level"] = planThoughtLevel }
+        if let utilityModel { out["utility_model"] = utilityModel }
+        if let utilityThoughtLevel { out["utility_thought_level"] = utilityThoughtLevel }
+        if let planFallbackModel { out["plan_fallback_model"] = planFallbackModel }
+        if let planFallbackThoughtLevel { out["plan_fallback_thought_level"] = planFallbackThoughtLevel }
+        if let utilityFallbackModel { out["utility_fallback_model"] = utilityFallbackModel }
+        if let utilityFallbackThoughtLevel { out["utility_fallback_thought_level"] = utilityFallbackThoughtLevel }
+        if let minLeft { out["min_left"] = minLeft }
         return out
     }
 
     /// Whether anything is handed over.
-    var on: Bool { compact || advisor || explore }
+    var on: Bool { compact || advisor || explore || plan || utility }
 }
 
 struct OffloadTokens: Decodable, Hashable, Sendable {
@@ -101,8 +182,11 @@ struct OffloadTokens: Decodable, Hashable, Sendable {
 struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
     let id: Int64
     let atMs: Int64
-    /// `compact`, `advisor` or `subagent`.
+    /// `compact`, `advisor`, `subagent` or `utility`.
     let kind: String
+    /// `Explore` or `Plan` for subagents; `title`, `name`, `branch`, `label` or `recap` for
+    /// background requests.
+    let agent: String?
     let session: String?
     let project: String?
     let model: String?
@@ -122,11 +206,14 @@ struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
     let waitedMs: Int64
     let durationMs: Int64
     let error: String?
+    /// Why the preferred model was passed over for the fallback.
+    let fallback: String?
     /// How the agent went about it (latest entries only; live while it runs).
     let steps: [AgentStep]
 
     enum CodingKeys: String, CodingKey {
         case id, kind, session, project, model, state, approval, answer, tokens, error, files, steps
+        case fallback, agent
         case toolCalls = "tool_calls"
         case atMs = "at_ms"
         case promptBytes = "prompt_bytes"
@@ -142,6 +229,7 @@ struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
         id = try c.decode(Int64.self, forKey: .id)
         atMs = try c.decode(Int64.self, forKey: .atMs)
         kind = try c.decode(String.self, forKey: .kind)
+        agent = try c.decodeIfPresent(String.self, forKey: .agent)
         session = try c.decodeIfPresent(String.self, forKey: .session)
         project = try c.decodeIfPresent(String.self, forKey: .project)
         model = try c.decodeIfPresent(String.self, forKey: .model)
@@ -158,10 +246,24 @@ struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
         waitedMs = try c.decodeIfPresent(Int64.self, forKey: .waitedMs) ?? 0
         durationMs = try c.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0
         error = try c.decodeIfPresent(String.self, forKey: .error)
+        fallback = try c.decodeIfPresent(String.self, forKey: .fallback)
         steps = try c.decodeIfPresent([AgentStep].self, forKey: .steps) ?? []
     }
 
     var pending: Bool { state == "pending" }
+
+    /// What it was: the kind, or the subagent or background request it stood for.
+    var label: String {
+        switch (kind, agent) {
+        case ("subagent", let a?): a
+        case ("utility", "title"?): "Session title"
+        case ("utility", "name"?): "Session name"
+        case ("utility", "branch"?): "Title and branch"
+        case ("utility", "label"?): "Tool label"
+        case ("utility", "recap"?): "Recap"
+        default: Fmt.kind(kind)
+        }
+    }
     var date: Date { Date(timeIntervalSince1970: Double(atMs) / 1000) }
 }
 
@@ -313,12 +415,25 @@ struct AntigravityTab: View {
                     .help("Claude Code's /compact and auto-compaction are summarized by Antigravity instead of Claude")
                 Toggle("Hand advisor consultations to Antigravity", isOn: binding(\.advisor))
                     .help("The advisor tool is answered by Antigravity; on the subscription the proxy emulates the tool for this")
-                Toggle("Hand Explore and Plan subagents to Antigravity", isOn: binding(\.explore))
-                    .help("Claude Code's read-only subagents are done by Antigravity: it searches and reads the project's files itself (always, whatever the setting below; never changing them) and its report is the subagent's answer")
+                Toggle("Hand Explore subagents to Antigravity", isOn: binding(\.explore))
+                    .help("Claude Code's Explore subagents (read-only searches) are done by Antigravity: it searches and reads the project's files itself (always, whatever the setting below; never changing them) and its report is the subagent's answer")
+                Toggle("Hand Plan subagents to Antigravity", isOn: binding(\.plan))
+                    .help("Claude Code's Plan subagents (read-only, they design an implementation plan) are done by Antigravity, as Explore")
+                Toggle("Hand titles, labels and recaps to Antigravity", isOn: binding(\.utility))
+                    .help("Claude Code's session titles and names, tool-call labels and the recap shown when you come back. Never asked about; the answer is checked against the format Claude Code expects, and anything else (or any other background request, such as permission checks) goes the usual way")
                 Toggle("Approve automatically", isOn: binding(\.autoApprove))
                     .help("Without it, every request waits up to 2 minutes for your approval in the menu")
                 Toggle("Let Antigravity read the project's files", isOn: binding(\.projectFiles))
                     .help("The agent works in the chat's project directory and may read its files (decision records, docs, code) to check facts. Writing and commands are refused and sandboxed. More of the project reaches Google, and requests take longer.")
+                Picker("Switch models below", selection: minLeftBinding) {
+                    ForEach([0, 5, 10, 15, 20, 25, 30, 50], id: \.self) { p in
+                        Text(p == 0 ? "never (until refused)" : "\(p)% left"
+                            + (p == AntigravitySettings.defaultMinLeft ? " (default)" : ""))
+                            .tag(p)
+                    }
+                }
+                .frame(maxWidth: 300)
+                .help("Each task uses its model until less than this share of that model's Antigravity limits is left in the 5-hour or the weekly window, then its fallback; when both run low, the request goes the usual way")
                 Text(settings.projectFiles
                     ? "Refused, expired and failed requests go the usual way. Antigravity sees the "
                         + "conversation and may read the project's files, never change them or run commands."
@@ -336,12 +451,40 @@ struct AntigravityTab: View {
                     defaults: AntigravitySettings.defaultCompact
                 )
                 taskPickers(
+                    "then", model: \.compactFallbackModel, level: \.compactFallbackThoughtLevel,
+                    defaults: AntigravitySettings.defaultCompactFallback, fallback: true
+                )
+                taskPickers(
                     "Advisor", model: \.advisorModel, level: \.advisorThoughtLevel,
                     defaults: AntigravitySettings.defaultAdvisor
                 )
                 taskPickers(
+                    "then", model: \.advisorFallbackModel, level: \.advisorFallbackThoughtLevel,
+                    defaults: AntigravitySettings.defaultAdvisorFallback, fallback: true
+                )
+                taskPickers(
                     "Explore", model: \.exploreModel, level: \.exploreThoughtLevel,
                     defaults: AntigravitySettings.defaultExplore
+                )
+                taskPickers(
+                    "then", model: \.exploreFallbackModel, level: \.exploreFallbackThoughtLevel,
+                    defaults: AntigravitySettings.defaultExploreFallback, fallback: true
+                )
+                taskPickers(
+                    "Plan", model: \.planModel, level: \.planThoughtLevel,
+                    defaults: AntigravitySettings.defaultPlan
+                )
+                taskPickers(
+                    "then", model: \.planFallbackModel, level: \.planFallbackThoughtLevel,
+                    defaults: AntigravitySettings.defaultPlanFallback, fallback: true
+                )
+                taskPickers(
+                    "Titles and recaps", model: \.utilityModel, level: \.utilityThoughtLevel,
+                    defaults: AntigravitySettings.defaultUtility
+                )
+                taskPickers(
+                    "then", model: \.utilityFallbackModel, level: \.utilityFallbackThoughtLevel,
+                    defaults: AntigravitySettings.defaultUtilityFallback, fallback: true
                 )
                 HStack(spacing: 6) {
                     Spacer()
@@ -353,6 +496,13 @@ struct AntigravityTab: View {
             }
             .frame(width: 340)
         }
+    }
+
+    private var minLeftBinding: Binding<Int> {
+        Binding(
+            get: { settings.minLeft ?? AntigravitySettings.defaultMinLeft },
+            set: { v in change { $0.minLeft = v == AntigravitySettings.defaultMinLeft ? nil : v } }
+        )
     }
 
     private func optional(_ key: WritableKeyPath<AntigravitySettings, String?>) -> Binding<String> {
@@ -376,15 +526,23 @@ struct AntigravityTab: View {
         _ title: String,
         model: WritableKeyPath<AntigravitySettings, String?>,
         level: WritableKeyPath<AntigravitySettings, String?>,
-        defaults: (model: String, level: String)
+        defaults: (model: String, level: String),
+        fallback: Bool = false
     ) -> some View {
         let agent = report?.agent
-        let current = settings[keyPath: model]
+        let current = settings[keyPath: model].flatMap { $0 == AntigravitySettings.noFallback ? nil : $0 }
         let aliases = choices(agent?.aliases, current: current.flatMap { $0.hasSuffix("-latest") ? $0 : nil })
         let models = choices(agent?.models, current: current.flatMap { $0.hasSuffix("-latest") ? nil : $0 })
-        Text(title).font(.subheadline.weight(.semibold)).padding(.top, 4)
-        Picker("Model", selection: optional(model)) {
+        if fallback {
+            Text("When its limits run low").font(.caption).foregroundStyle(.secondary)
+        } else {
+            Text(title).font(.subheadline.weight(.semibold)).padding(.top, 4)
+        }
+        Picker(fallback ? "Fallback" : "Model", selection: optional(model)) {
             Text("Default: \(modelName(defaults.model))").tag("")
+            if fallback {
+                Text("None: go the usual way").tag(AntigravitySettings.noFallback)
+            }
             if !aliases.isEmpty {
                 Section("Always the newest") {
                     ForEach(aliases, id: \.value) { Text(modelName($0.value)).tag($0.value) }
@@ -396,12 +554,17 @@ struct AntigravityTab: View {
                 }
             }
         }
-        .help("A \"Newest\" model follows new versions, e.g. claude-opus-latest picks the latest Claude Opus")
-        Picker("Thinking", selection: optional(level)) {
-            Text("Default: \(defaults.level)").tag("")
-            ForEach(choices(agent?.thoughtLevels, current: settings[keyPath: level]), id: \.value) {
-                Text($0.name).tag($0.value)
+        .help(fallback
+            ? "Used while less than the set share of the model above's limits is left; Gemini and Claude/GPT models have separate limits"
+            : "A \"Newest\" model follows new versions, e.g. claude-opus-latest picks the latest Claude Opus")
+        if !(fallback && settings[keyPath: model] == AntigravitySettings.noFallback) {
+            Picker("Thinking", selection: optional(level)) {
+                Text("Default: \(defaults.level)").tag("")
+                ForEach(choices(agent?.thoughtLevels, current: settings[keyPath: level]), id: \.value) {
+                    Text($0.name).tag($0.value)
+                }
             }
+            .help("Claude models think up to high; xhigh is for Gemini models only")
         }
     }
 
@@ -464,7 +627,7 @@ struct OffloadRow: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Circle().fill(color).frame(width: 7, height: 7)
-                Text(Fmt.kind(entry.kind)).fontWeight(.medium)
+                Text(entry.label).fontWeight(.medium)
                 if let project = Fmt.project(entry.project) {
                     Text(project).foregroundStyle(.secondary)
                 }
@@ -514,11 +677,12 @@ struct OffloadDetail: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
-                    row("Kind", Fmt.kind(entry.kind))
+                    row("Kind", entry.label)
                     row("State", Fmt.offloadState(entry.state).0)
                     if let a = entry.approval { row("Approved", a == "auto" ? "automatically" : "by you") }
                     if let m = entry.model { row("Claude asked for", m) }
                     if let m = entry.agentModel { row("Answered by", m) }
+                    if let f = entry.fallback { row("Fell back", f) }
                     if let p = entry.project { row("Project", p) }
                     if entry.files != nil {
                         row("Project files", entry.toolCalls == 0 ? "allowed, none read" : "\(entry.toolCalls) tool call(s)")
@@ -783,7 +947,7 @@ struct PendingOffloads: View {
                 ForEach(pending) { entry in
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
-                            Text(Fmt.kind(entry.kind)).fontWeight(.medium)
+                            Text(entry.label).fontWeight(.medium)
                             if let project = Fmt.project(entry.project) {
                                 Text(project).foregroundStyle(.secondary)
                             }

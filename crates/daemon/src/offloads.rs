@@ -7,6 +7,12 @@
 //! request the usual way. The history keeps the latest [`MAX_ENTRIES`] entries with a preview
 //! of the prompt and the answer, and for the latest [`MAX_TRACED`] how the agent went about
 //! it ([`Step`]s, followed while it runs), in a file private to the user.
+//!
+//! Each task has models in order of preference (by default Claude Opus, then Gemini Neon,
+//! which count against separate Antigravity limits). A model is passed over while less than
+//! the settings' share of its limits is left in either window ([`AgentLimits`]); when every
+//! one is, the task goes the usual way without asking. Limits not known (not read yet, `agy`
+//! failing) do not hold a model back.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -20,9 +26,11 @@ use claumaleon_control::{
     AgentState, AntigravityReport, Approval, OffloadEntry, OffloadState, Step,
 };
 use claumaleon_proxy::{OffloadAnswer, OffloadJob, Offloader, Routing};
+use claumaleon_route::models::QuotaGroup;
+use claumaleon_route::offload::check_answer;
 use claumaleon_route::{Antigravity, TaskModel};
 use claumaleon_secrets::SecretName;
-use claumaleon_usage::{TaskKind, Tokens};
+use claumaleon_usage::{Limit, Quota, TaskKind, Tokens, Window};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
 
@@ -38,6 +46,14 @@ pub const EXPLORE_TIMEOUT: Duration = Duration::from_secs(420);
 
 /// Tasks the agent works on at once; more wait for a turn.
 pub const MAX_RUNNING: usize = 2;
+
+/// How long a background request (title, label, recap) may take; Claude Code waits for it
+/// without a response begun, so it must end well before [`RUN_TIMEOUT`].
+pub const UTILITY_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Background requests run at once, besides [`MAX_RUNNING`] (they are short and must not wait
+/// behind an exploration).
+pub const MAX_UTILITY_RUNNING: usize = 2;
 
 /// Entries kept in the history.
 pub const MAX_ENTRIES: usize = 100;
@@ -104,6 +120,63 @@ pub trait Agent: Send + Sync {
     async fn sign_out(&self) -> Result<(), String>;
 }
 
+/// Antigravity's limits as known now: the daemon's [`crate::Quotas`] (a fixed set in tests).
+#[async_trait::async_trait]
+pub trait AgentLimits: Send + Sync {
+    /// The limits known now; may wait briefly for a first read.
+    async fn antigravity(&self) -> Quota;
+}
+
+#[async_trait::async_trait]
+impl AgentLimits for crate::Quotas {
+    async fn antigravity(&self) -> Quota {
+        crate::Quotas::antigravity(self).await
+    }
+}
+
+fn low_limit(limit: &Limit) -> String {
+    let window = match limit.window {
+        Window::FiveHours => "in the 5-hour window",
+        Window::Week => "this week",
+    };
+    let left = (1.0 - limit.used).clamp(0.0, 1.0) * 100.0;
+    format!("{}: {left:.0}% left {window}", limit.group)
+}
+
+/// The first model of `chain` with at least `min_left` (a fraction) of each of its group's
+/// limits left, and why the ones before it were passed over; or why none is used. Limits not
+/// known count as enough; a Gemini API key offers no Claude or GPT models.
+fn pick(
+    chain: Vec<TaskModel>,
+    quota: &Quota,
+    min_left: f64,
+    api_key: bool,
+) -> Result<(TaskModel, Option<String>), String> {
+    let mut passed: Vec<String> = Vec::new();
+    for task in chain {
+        let group = QuotaGroup::of_model(&task.model);
+        if api_key && group == Some(QuotaGroup::ClaudeGpt) {
+            passed.push(format!("{} needs the Google account", task.model));
+            continue;
+        }
+        let low = group.and_then(|g| {
+            quota
+                .limits
+                .iter()
+                .filter(|l| QuotaGroup::of_limit(&l.group) == Some(g) && 1.0 - l.used < min_left)
+                .max_by(|a, b| a.used.total_cmp(&b.used))
+        });
+        match low {
+            None => return Ok((task, (!passed.is_empty()).then(|| passed.join("; ")))),
+            Some(l) => passed.push(low_limit(l)),
+        }
+    }
+    Err(format!(
+        "Antigravity's limits are low ({}); the request went the usual way",
+        passed.join("; ")
+    ))
+}
+
 #[derive(Default)]
 struct State {
     /// Newest first.
@@ -116,10 +189,12 @@ struct State {
 struct Inner {
     routing: Arc<Routing>,
     agent: Arc<dyn Agent>,
+    limits: Arc<dyn AgentLimits>,
     path: Option<PathBuf>,
     state: Mutex<State>,
     writing: Mutex<()>,
     running: Semaphore,
+    helpers: Semaphore,
 }
 
 /// The handed-over requests. Cheap to clone; clones share everything.
@@ -179,25 +254,40 @@ fn project_dir(project: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn wants(settings: &Antigravity, kind: TaskKind) -> bool {
-    match kind {
+fn is_plan(job: &OffloadJob) -> bool {
+    job.kind == TaskKind::Subagent && job.agent.as_deref() == Some("Plan")
+}
+
+fn wants(settings: &Antigravity, job: &OffloadJob) -> bool {
+    match job.kind {
         TaskKind::Compact => settings.compact,
         TaskKind::Advisor => settings.advisor,
+        TaskKind::Subagent if is_plan(job) => settings.plan,
         TaskKind::Subagent => settings.explore,
+        TaskKind::Utility => settings.utility && job.format.is_some(),
         _ => false,
     }
 }
 
 impl Offloads {
-    /// The handed-over requests, kept in memory only.
-    pub fn memory(routing: Arc<Routing>, agent: Arc<dyn Agent>) -> Self {
-        Self::with(routing, agent, None, State::default())
+    /// The handed-over requests, kept in memory only; models picked by `limits`.
+    pub fn memory(
+        routing: Arc<Routing>,
+        agent: Arc<dyn Agent>,
+        limits: Arc<dyn AgentLimits>,
+    ) -> Self {
+        Self::with(routing, agent, limits, None, State::default())
     }
 
     /// The handed-over requests with the history in `path` (missing or unreadable is an empty
     /// history; entries that were waiting or running when the daemon stopped are marked
     /// failed). Blocks on the file system.
-    pub fn open(routing: Arc<Routing>, agent: Arc<dyn Agent>, path: PathBuf) -> Self {
+    pub fn open(
+        routing: Arc<Routing>,
+        agent: Arc<dyn Agent>,
+        limits: Arc<dyn AgentLimits>,
+        path: PathBuf,
+    ) -> Self {
         let mut entries: VecDeque<OffloadEntry> = fs::metadata(&path)
             .ok()
             .filter(|m| m.len() <= MAX_HISTORY_BYTES)
@@ -220,12 +310,13 @@ impl Offloads {
             next_id,
             ..State::default()
         };
-        Self::with(routing, agent, Some(path), state)
+        Self::with(routing, agent, limits, Some(path), state)
     }
 
     fn with(
         routing: Arc<Routing>,
         agent: Arc<dyn Agent>,
+        limits: Arc<dyn AgentLimits>,
         path: Option<PathBuf>,
         state: State,
     ) -> Self {
@@ -233,10 +324,12 @@ impl Offloads {
             inner: Arc::new(Inner {
                 routing,
                 agent,
+                limits,
                 path,
                 state: Mutex::new(state),
                 writing: Mutex::new(()),
                 running: Semaphore::new(MAX_RUNNING),
+                helpers: Semaphore::new(MAX_UTILITY_RUNNING),
             }),
         }
     }
@@ -381,6 +474,7 @@ impl Offloads {
             id,
             at_ms: crate::now_ms(),
             kind: job.kind,
+            agent: job.agent.clone(),
             session: job.session.clone(),
             project: job.project.clone(),
             model: job.model.clone(),
@@ -401,6 +495,7 @@ impl Offloads {
             waited_ms: 0,
             duration_ms: 0,
             error: None,
+            fallback: None,
             steps: Vec::new(),
         };
         s.entries.push_front(entry);
@@ -421,7 +516,7 @@ impl Offloads {
 impl Offloader for Offloads {
     async fn offload(&self, job: OffloadJob) -> Option<OffloadAnswer> {
         let settings = self.inner.routing.current().antigravity.clone();
-        if !wants(&settings, job.kind) {
+        if !wants(&settings, &job) {
             return None;
         }
         // A read-only subagent always reads the project; without a readable one it stays.
@@ -431,7 +526,42 @@ impl Offloader for Offloads {
         } else {
             None
         };
-        let (id, waiter) = self.admit(&job, settings.auto_approve);
+        let utility = job.kind == TaskKind::Utility;
+        let chain = match job.kind {
+            TaskKind::Advisor => settings.advisor_chain(),
+            TaskKind::Subagent if is_plan(&job) => settings.plan_chain(),
+            TaskKind::Subagent => settings.explore_chain(),
+            TaskKind::Utility => settings.utility_chain(),
+            _ => settings.compact_chain(),
+        };
+        let quota = self.inner.limits.antigravity().await;
+        let (task, fallback) = match pick(
+            chain,
+            &quota,
+            settings.min_left_fraction(),
+            settings.api_key,
+        ) {
+            Ok(picked) => picked,
+            Err(why) => {
+                tracing::info!(%why, "handed-over request goes the usual way");
+                let (id, _) = self.admit(&job, true);
+                self.update(id, |e| {
+                    e.state = OffloadState::Failed;
+                    e.approval = None;
+                    e.error = Some(why);
+                });
+                return None;
+            }
+        };
+        // Background requests are never asked about: turning them on is the approval, and a
+        // title waiting minutes for a click would be worse than none.
+        let (id, waiter) = self.admit(&job, settings.auto_approve || utility);
+        if fallback.is_some() {
+            tracing::info!(id, model = %task.model, ?fallback, "falling back");
+            if let Some(e) = self.lock().entries.iter_mut().find(|e| e.id == id) {
+                e.fallback = fallback;
+            }
+        }
         self.save();
         if let Some(rx) = waiter {
             let asked = Instant::now();
@@ -456,21 +586,29 @@ impl Offloader for Offloads {
             }
         }
 
-        let _turn = self.inner.running.acquire().await.ok()?;
-        let started = Instant::now();
-        let task = match job.kind {
-            TaskKind::Advisor => settings.advisor_task(),
-            TaskKind::Subagent => settings.explore_task(),
-            _ => settings.compact_task(),
+        let pool = if utility {
+            &self.inner.helpers
+        } else {
+            &self.inner.running
         };
+        let _turn = pool.acquire().await.ok()?;
+        let started = Instant::now();
+        // Compaction and the advisor read where the whole conversation worked: a chat that
+        // moved between checkouts talks about all of them.
         let project = explore_dir.or_else(|| {
-            settings
-                .project_files
-                .then(|| job.project.as_deref().and_then(project_dir))
+            (settings.project_files && !utility)
+                .then(|| {
+                    job.workspace
+                        .as_deref()
+                        .and_then(project_dir)
+                        .or_else(|| job.project.as_deref().and_then(project_dir))
+                })
                 .flatten()
         });
         let timeout = if explore {
             EXPLORE_TIMEOUT
+        } else if utility {
+            UTILITY_TIMEOUT
         } else {
             RUN_TIMEOUT
         };
@@ -494,7 +632,19 @@ impl Offloader for Offloads {
                 .run(&job.prompt, &task, project.as_deref(), &settings, progress),
         );
         let outcome = match run.await {
-            Ok(Ok(a)) if !a.text.trim().is_empty() => Ok(a),
+            Ok(Ok(mut a)) if !a.text.trim().is_empty() => match &job.format {
+                Some(format) => match check_answer(format, &a.text) {
+                    Ok(text) => {
+                        a.text = text;
+                        Ok(a)
+                    }
+                    Err(why) => Err(format!(
+                        "the answer is not what Claude Code expects ({why}): {}",
+                        cut(&a.text, 200)
+                    )),
+                },
+                None => Ok(a),
+            },
             Ok(Ok(_)) => Err("the agent answered nothing".to_owned()),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(format!("no answer within {} seconds", timeout.as_secs())),
@@ -537,6 +687,7 @@ impl Offloader for Offloads {
 mod tests {
     use super::*;
     use claumaleon_route::Config;
+    use claumaleon_route::offload::AnswerFormat;
 
     struct Fake {
         answer: Result<&'static str, &'static str>,
@@ -591,7 +742,36 @@ mod tests {
         }
     }
 
-    fn offloads(settings: &str, answer: Result<&'static str, &'static str>) -> Offloads {
+    struct Fixed(Vec<Limit>);
+
+    #[async_trait::async_trait]
+    impl AgentLimits for Fixed {
+        async fn antigravity(&self) -> Quota {
+            Quota {
+                limits: self.0.clone(),
+                checked_ms: Some(1),
+                error: None,
+            }
+        }
+    }
+
+    fn limit(group: &str, window: Window, used: f64) -> Limit {
+        Limit {
+            group: group.into(),
+            window,
+            used,
+            resets_at_ms: None,
+        }
+    }
+
+    const CLAUDE: &str = "Claude and GPT models";
+    const GEMINI: &str = "Gemini Models";
+
+    fn limited(
+        settings: &str,
+        answer: Result<&'static str, &'static str>,
+        limits: Vec<Limit>,
+    ) -> Offloads {
         let config = Config::parse(&format!("[antigravity]\n{settings}")).unwrap();
         Offloads::memory(
             Arc::new(Routing::new(config)),
@@ -599,14 +779,113 @@ mod tests {
                 answer,
                 delay: Duration::from_millis(5),
             }),
+            Arc::new(Fixed(limits)),
         )
+    }
+
+    fn offloads(settings: &str, answer: Result<&'static str, &'static str>) -> Offloads {
+        limited(settings, answer, Vec::new())
+    }
+
+    fn task(model: &str) -> TaskModel {
+        TaskModel {
+            model: model.into(),
+            thought_level: "high".into(),
+        }
+    }
+
+    #[test]
+    fn models_are_passed_over_when_their_limits_run_low() {
+        let chain = || vec![task("claude-opus-latest"), task("gemini-neon-latest")];
+        let quota = |limits| Quota {
+            limits,
+            ..Quota::default()
+        };
+        let unknown = pick(chain(), &Quota::default(), 0.15, false).unwrap();
+        assert_eq!(unknown, (task("claude-opus-latest"), None));
+
+        let plenty = quota(vec![
+            limit(CLAUDE, Window::FiveHours, 0.5),
+            limit(CLAUDE, Window::Week, 0.84),
+            limit(GEMINI, Window::Week, 0.99),
+        ]);
+        assert_eq!(
+            pick(chain(), &plenty, 0.15, false).unwrap().0.model,
+            "claude-opus-latest"
+        );
+
+        let week = quota(vec![
+            limit(CLAUDE, Window::FiveHours, 0.1),
+            limit(CLAUDE, Window::Week, 0.9),
+            limit(GEMINI, Window::FiveHours, 0.2),
+        ]);
+        let (t, why) = pick(chain(), &week, 0.15, false).unwrap();
+        assert_eq!(t.model, "gemini-neon-latest");
+        assert_eq!(
+            why.as_deref(),
+            Some("Claude and GPT models: 10% left this week")
+        );
+        assert_eq!(
+            pick(chain(), &week, 0.0, false).unwrap().0.model,
+            "claude-opus-latest"
+        );
+
+        let both = quota(vec![
+            limit(CLAUDE, Window::FiveHours, 0.95),
+            limit(GEMINI, Window::FiveHours, 0.5),
+            limit(GEMINI, Window::Week, 0.97),
+        ]);
+        let none = pick(chain(), &both, 0.15, false).unwrap_err();
+        assert!(
+            none.contains("Claude and GPT models: 5% left in the 5-hour window"),
+            "{none}"
+        );
+        assert!(none.contains("Gemini Models: 3% left this week"), "{none}");
+
+        let (t, why) = pick(chain(), &Quota::default(), 0.15, true).unwrap();
+        assert_eq!(t.model, "gemini-neon-latest");
+        assert!(why.unwrap().contains("Google account"));
+    }
+
+    #[tokio::test]
+    async fn low_limits_fall_back_then_go_the_usual_way() {
+        let o = limited(
+            "compact = true\nauto_approve = true",
+            Ok("Summary."),
+            vec![limit(CLAUDE, Window::Week, 0.9)],
+        );
+        o.offload(job(TaskKind::Compact)).await.unwrap();
+        let e = &o.report().entries[0];
+        assert_eq!(e.agent_model.as_deref(), Some("gemini-neon-latest-low"));
+        assert_eq!(
+            e.fallback.as_deref(),
+            Some("Claude and GPT models: 10% left this week")
+        );
+
+        // Not even asked about when nothing is left.
+        let o = limited(
+            "compact = true",
+            Ok("Summary."),
+            vec![
+                limit(CLAUDE, Window::Week, 0.9),
+                limit(GEMINI, Window::FiveHours, 0.86),
+            ],
+        );
+        assert!(o.offload(job(TaskKind::Compact)).await.is_none());
+        let e = &o.report().entries[0];
+        assert_eq!((e.state, e.approval), (OffloadState::Failed, None));
+        assert!(e.error.as_ref().unwrap().contains("limits are low"));
+        assert_eq!(o.pending(), 0);
     }
 
     fn job(kind: TaskKind) -> OffloadJob {
         OffloadJob {
             kind,
+            agent: None,
+            format: None,
             session: Some("s-1".into()),
             project: None,
+            workspace: None,
             model: Some("claude-sonnet-5".into()),
             prompt: format!("Summarize{}", "x".repeat(20_000)),
         }
@@ -632,7 +911,7 @@ mod tests {
         assert_eq!(e.approval, Some(Approval::Auto));
         assert_eq!(e.answer.as_deref(), Some("Summary."));
         assert_eq!(e.steps.len(), 2);
-        assert_eq!(e.agent_model.as_deref(), Some("gemini-neon-latest-low"));
+        assert_eq!(e.agent_model.as_deref(), Some("claude-opus-latest-low"));
         assert_eq!(e.prompt_bytes, 20_009);
         assert!(e.prompt_preview.len() < 7000 && e.prompt_preview.contains("bytes …]"));
         assert!(
@@ -648,6 +927,7 @@ mod tests {
         let project = dir.path().to_string_lossy().into_owned();
         let explore = |project: Option<&str>| OffloadJob {
             project: project.map(str::to_owned),
+            workspace: None,
             ..job(TaskKind::Subagent)
         };
         let o = offloads("compact = true\nauto_approve = true", Ok("Found it."));
@@ -666,7 +946,7 @@ mod tests {
             canonical.to_str(),
             "without project_files"
         );
-        assert_eq!(e.agent_model.as_deref(), Some("gemini-neon-latest-high"));
+        assert_eq!(e.agent_model.as_deref(), Some("claude-opus-latest-high"));
         assert_eq!(e.kind, TaskKind::Subagent);
 
         assert!(o.offload(explore(None)).await.is_none(), "no project");
@@ -678,11 +958,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_is_its_own_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = OffloadJob {
+            agent: Some("Plan".into()),
+            project: Some(dir.path().to_string_lossy().into_owned()),
+            workspace: None,
+            ..job(TaskKind::Subagent)
+        };
+        let o = offloads("explore = true\nauto_approve = true", Ok("The plan."));
+        assert!(o.offload(plan.clone()).await.is_none(), "plan is off");
+        assert!(o.report().entries.is_empty());
+
+        let o = offloads(
+            "plan = true\nauto_approve = true\nplan_model = \"gemini-carbon-latest\"",
+            Ok("The plan."),
+        );
+        assert_eq!(o.offload(plan.clone()).await.unwrap().text, "The plan.");
+        let e = &o.report().entries[0];
+        assert_eq!(e.agent.as_deref(), Some("Plan"));
+        assert_eq!(e.agent_model.as_deref(), Some("gemini-carbon-latest-high"));
+        let explore = OffloadJob {
+            agent: Some("Explore".into()),
+            ..plan
+        };
+        assert!(o.offload(explore).await.is_none(), "explore is off");
+    }
+
+    #[tokio::test]
+    async fn background_answers_are_checked_and_never_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let title = OffloadJob {
+            agent: Some("title".into()),
+            format: Some(AnswerFormat::Json(vec!["title".into()])),
+            project: Some(dir.path().to_string_lossy().into_owned()),
+            workspace: None,
+            ..job(TaskKind::Utility)
+        };
+        let o = offloads(
+            "utility = true\nproject_files = true",
+            Ok("```json\n{\"title\": \"Parser tests\"}\n```"),
+        );
+        let a = o.offload(title.clone()).await.unwrap();
+        assert_eq!(a.text, r#"{"title":"Parser tests"}"#);
+        let e = &o.report().entries[0];
+        assert_eq!(
+            (e.state, e.approval),
+            (OffloadState::Done, Some(Approval::Auto))
+        );
+        assert_eq!(e.agent.as_deref(), Some("title"));
+        assert_eq!(e.agent_model.as_deref(), Some("claude-opus-latest-low"));
+        assert_eq!(e.files, None, "background requests never read files");
+        assert!(
+            o.offload(OffloadJob {
+                format: None,
+                ..title.clone()
+            })
+            .await
+            .is_none(),
+            "no format, no hand-over"
+        );
+
+        let o = offloads("utility = true", Ok("Sure! Here is a title: Parser tests"));
+        assert!(o.offload(title.clone()).await.is_none());
+        let e = &o.report().entries[0];
+        assert_eq!(e.state, OffloadState::Failed);
+        assert!(
+            e.error
+                .as_ref()
+                .unwrap()
+                .contains("not what Claude Code expects"),
+            "{:?}",
+            e.error
+        );
+
+        let o = offloads("compact = true\nauto_approve = true", Ok("{}"));
+        assert!(o.offload(title).await.is_none(), "utility is off");
+    }
+
+    #[tokio::test]
     async fn project_files_are_offered_only_when_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().to_string_lossy().into_owned();
         let with = |project: &str| OffloadJob {
             project: Some(project.to_owned()),
+            workspace: None,
             ..job(TaskKind::Compact)
         };
 
@@ -716,6 +1076,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_advisor_reads_where_the_whole_chat_worked() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("rowboat");
+        std::fs::create_dir(&checkout).unwrap();
+        let o = offloads(
+            "advisor = true\nauto_approve = true\nproject_files = true",
+            Ok("Advice."),
+        );
+        let advise = |workspace: Option<String>| OffloadJob {
+            project: Some(checkout.to_string_lossy().into_owned()),
+            workspace,
+            ..job(TaskKind::Advisor)
+        };
+        o.offload(advise(Some(dir.path().to_string_lossy().into_owned())))
+            .await
+            .unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        assert_eq!(o.report().entries[0].files.as_deref(), parent.to_str());
+        if let Some(home) = std::env::var_os("HOME") {
+            o.offload(advise(Some(home.to_string_lossy().into_owned())))
+                .await
+                .unwrap();
+            let own = checkout.canonicalize().unwrap();
+            assert_eq!(
+                o.report().entries[0].files.as_deref(),
+                own.to_str(),
+                "never the home directory: the current checkout then"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn tasks_wait_for_the_user() {
         let o = offloads("compact = true\nadvisor = true", Ok("Advice."));
         let run = tokio::spawn({
@@ -727,7 +1119,7 @@ mod tests {
         o.decide(id, true);
         assert_eq!(run.await.unwrap().unwrap().text, "Advice.");
         let e = &o.report().entries[0];
-        assert_eq!(e.agent_model.as_deref(), Some("gemini-neon-latest-high"));
+        assert_eq!(e.agent_model.as_deref(), Some("claude-opus-latest-high"));
         assert_eq!(
             (e.state, e.approval),
             (OffloadState::Done, Some(Approval::User))
@@ -797,7 +1189,8 @@ mod tests {
             answer: Ok("Summary."),
             delay: Duration::ZERO,
         });
-        let o = Offloads::open(routing.clone(), agent.clone(), path.clone());
+        let limits: Arc<dyn AgentLimits> = Arc::new(Fixed(Vec::new()));
+        let o = Offloads::open(routing.clone(), agent.clone(), limits.clone(), path.clone());
         o.offload(job(TaskKind::Compact)).await.unwrap();
         o.lock().entries[0].state = OffloadState::Running;
         o.save();
@@ -814,7 +1207,7 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let again = Offloads::open(routing, agent, path);
+        let again = Offloads::open(routing, agent, limits, path);
         let e = &again.report().entries[0];
         assert_eq!(e.state, OffloadState::Failed);
         assert_eq!(e.answer.as_deref(), Some("Summary."));

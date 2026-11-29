@@ -4,6 +4,7 @@ members = [
   "crates/route",
   "crates/usage",
   "crates/acp",
+  "crates/transcript",
   "crates/control",
   "crates/secrets",
   "crates/secrets-keychain",
@@ -15,7 +16,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 rust-version = "1.99"
 publish = false
@@ -25,6 +26,7 @@ repository = "https://github.com/kriakiku/claumaleon"
 claumaleon-route = { path = "crates/route" }
 claumaleon-usage = { path = "crates/usage" }
 claumaleon-acp = { path = "crates/acp" }
+claumaleon-transcript = { path = "crates/transcript" }
 claumaleon-control = { path = "crates/control" }
 claumaleon-secrets = { path = "crates/secrets" }
 claumaleon-secrets-keychain = { path = "crates/secrets-keychain" }

@@ -24,9 +24,47 @@ struct ClaumaleonApp: App {
         Window("Claumaleon", id: "settings") {
             SettingsView()
                 .environment(state)
-                .frame(minWidth: 760, minHeight: 520)
+                .frame(minWidth: 800, minHeight: 520)
+                .background(FullAppWindow())
         }
         .windowResizability(.contentMinSize)
+    }
+}
+
+/// Makes the settings window behave like a regular app's while it is open: a Dock icon, the
+/// app menu, Command-Tab and full screen. When it closes the app goes back to the menu bar
+/// only (`LSUIElement`).
+struct FullAppWindow: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            guard let window = view.window else { return }
+            window.collectionBehavior.insert(.fullScreenPrimary)
+            context.coordinator.watch(window)
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    @MainActor final class Coordinator {
+        private var observer: NSObjectProtocol?
+
+        func watch(_ window: NSWindow) {
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: window, queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    _ = NSApp.setActivationPolicy(.accessory)
+                }
+            }
+        }
     }
 }
 
@@ -78,7 +116,7 @@ struct MenuView: View {
                 UsageSummaryLine()
                 LimitsSummaryLine()
                 if let a = state.status?.antigravity, a.on {
-                    Text("Antigravity: \([a.compact ? "compaction" : nil, a.advisor ? "advisor" : nil, a.explore ? "Explore" : nil].compactMap { $0 }.joined(separator: ", "))"
+                    Text("Antigravity: \([a.compact ? "compaction" : nil, a.advisor ? "advisor" : nil, a.explore ? "Explore" : nil, a.plan ? "Plan" : nil, a.utility ? "titles" : nil].compactMap { $0 }.joined(separator: ", "))"
                         + (a.autoApprove ? ", approved automatically" : ", asks first"))
                         .font(.caption)
                         .foregroundStyle(.secondary)

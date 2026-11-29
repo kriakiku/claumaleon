@@ -22,18 +22,24 @@
 //! {"v":1,"op":"sign_out_antigravity"}
 //! {"v":1,"op":"set_gemini_key","key":"…"}
 //! {"v":1,"op":"delete_gemini_key"}
+//! {"v":1,"op":"chats","limit":50}
+//! {"v":1,"op":"chat","session":"62bdecf0-…","agent":"a077efe30bd084670"}
 //! ```
 //!
 //! Every response is `{"v":1,"ok":true,"status":{…}}`, `{"v":1,"ok":true,"usage":{…}}` (the
 //! answer to `usage`), `{"v":1,"ok":true,"antigravity":{…}}` (the answer to `antigravity`,
 //! `decide_offload`, `probe_antigravity`, `clear_offloads`, `sign_in_antigravity` and
-//! `sign_out_antigravity`) or `{"v":1,"ok":false,"error":{"code":"…","message":"…"}}`. Frames are at most [`MAX_FRAME`]
+//! `sign_out_antigravity`), `{"v":1,"ok":true,"chats":[…]}` (the answer to `chats`),
+//! `{"v":1,"ok":true,"chat":{…}}` (the answer to `chat`) or `{"v":1,"ok":false,"error":{"code":"…","message":"…"}}`. Frames are at most [`MAX_FRAME`]
 //! bytes. Keys only ever travel towards the daemon; no response carries one.
 
 use std::fmt;
 
 pub use claumaleon_acp::Step;
 use claumaleon_route::{Antigravity, Provider, ProviderId, Route, Target};
+pub use claumaleon_transcript::{
+    AgentSummary, ChatDetail, ChatSummary, Item, Transcript, WorkflowSummary,
+};
 use claumaleon_usage::{Report, TaskKind, Tokens};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -166,7 +172,7 @@ pub enum Request {
     /// Replaces what is handed to Antigravity.
     SetAntigravity {
         /// The new settings.
-        settings: Antigravity,
+        settings: Box<Antigravity>,
     },
     /// The history of handed-over requests and what is known about the agent. Read-only;
     /// answered with [`Response::Antigravity`].
@@ -197,7 +203,25 @@ pub enum Request {
     },
     /// Deletes the stored Gemini API key.
     DeleteGeminiKey,
+    /// Claude Code's chats, most recently changed first; answered with [`Response::Chats`].
+    Chats {
+        /// At most this many ([`MAX_CHATS`] when unset or larger).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// A chat with its subagents and the transcript of the chat or of one subagent; answered
+    /// with [`Response::Chat`].
+    Chat {
+        /// Claude Code's session id.
+        session: String,
+        /// The subagent whose transcript to send; the chat's own when unset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
 }
+
+/// The most chats a [`Request::Chats`] answers with.
+pub const MAX_CHATS: u32 = 200;
 
 /// Where a handed-over request is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,8 +258,13 @@ pub struct OffloadEntry {
     pub id: u64,
     /// When it arrived, milliseconds since the Unix epoch.
     pub at_ms: u64,
-    /// [`TaskKind::Compact`], [`TaskKind::Advisor`] or [`TaskKind::Subagent`].
+    /// [`TaskKind::Compact`], [`TaskKind::Advisor`], [`TaskKind::Subagent`] or
+    /// [`TaskKind::Utility`].
     pub kind: TaskKind,
+    /// `Explore` or `Plan` for subagents; `title`, `name`, `branch`, `label` or `recap` for
+    /// background requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// Claude Code's session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
@@ -281,6 +310,10 @@ pub struct OffloadEntry {
     /// Why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why a preferred model was passed over for a later one (its Antigravity limits ran
+    /// low), for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
     /// How the agent went about it: thoughts, tool calls, text (kept for the latest
     /// entries only; while it runs, as far as it got).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -415,6 +448,8 @@ pub enum ErrorCode {
     Busy,
     /// Claude Code's settings could not be read or written.
     ClaudeSettings,
+    /// The chat or subagent asked for does not exist.
+    NotFound,
 }
 
 /// A refused request: a stable code and a message for people, which never carries a key.
@@ -435,6 +470,10 @@ pub enum Response {
     Usage(Box<Report>),
     /// The Antigravity history and agent.
     Antigravity(Box<AntigravityReport>),
+    /// Claude Code's chats a [`Request::Chats`] asked for.
+    Chats(Vec<ChatSummary>),
+    /// The chat a [`Request::Chat`] asked for.
+    Chat(Box<ChatDetail>),
     /// Refused.
     Err(Failure),
 }
@@ -467,7 +506,26 @@ struct ResponseFrame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     antigravity: Option<Box<AntigravityReport>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    chats: Option<Vec<ChatSummary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat: Option<Box<ChatDetail>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<Failure>,
+}
+
+impl ResponseFrame {
+    fn ok() -> Self {
+        Self {
+            v: VERSION,
+            ok: true,
+            status: None,
+            usage: None,
+            antigravity: None,
+            chats: None,
+            chat: None,
+            error: None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -509,57 +567,59 @@ pub fn encode_request(request: &Request) -> Vec<u8> {
 pub fn decode_response(line: &[u8]) -> Result<Response, ControlError> {
     check_version(line, MAX_RESPONSE_FRAME)?;
     let frame: ResponseFrame = serde_json::from_slice(line).map_err(|_| ControlError::Malformed)?;
-    match (
-        frame.ok,
-        frame.status,
-        frame.usage,
-        frame.antigravity,
-        frame.error,
-    ) {
-        (true, Some(status), None, None, None) => Ok(Response::Ok(status)),
-        (true, None, Some(usage), None, None) => Ok(Response::Usage(usage)),
-        (true, None, None, Some(a), None) => Ok(Response::Antigravity(a)),
-        (false, None, None, None, Some(failure)) => Ok(Response::Err(failure)),
-        _ => Err(ControlError::Malformed),
+    let ResponseFrame {
+        ok,
+        status,
+        usage,
+        antigravity,
+        chats,
+        chat,
+        error,
+        ..
+    } = frame;
+    let given = [
+        status.is_some(),
+        usage.is_some(),
+        antigravity.is_some(),
+        chats.is_some(),
+        chat.is_some(),
+        error.is_some(),
+    ];
+    if given.iter().filter(|g| **g).count() != 1 || ok == error.is_some() {
+        return Err(ControlError::Malformed);
     }
+    let response = if let Some(s) = status {
+        Response::Ok(s)
+    } else if let Some(u) = usage {
+        Response::Usage(u)
+    } else if let Some(a) = antigravity {
+        Response::Antigravity(a)
+    } else if let Some(c) = chats {
+        Response::Chats(c)
+    } else if let Some(c) = chat {
+        Response::Chat(c)
+    } else if let Some(f) = error {
+        Response::Err(f)
+    } else {
+        return Err(ControlError::Malformed);
+    };
+    Ok(response)
 }
 
 /// Encodes one response line, newline included.
 pub fn encode_response(response: &Response) -> Vec<u8> {
-    let frame = match response {
-        Response::Ok(s) => ResponseFrame {
-            v: VERSION,
-            ok: true,
-            status: Some(s.clone()),
-            usage: None,
-            antigravity: None,
-            error: None,
-        },
-        Response::Usage(u) => ResponseFrame {
-            v: VERSION,
-            ok: true,
-            status: None,
-            usage: Some(u.clone()),
-            antigravity: None,
-            error: None,
-        },
-        Response::Antigravity(a) => ResponseFrame {
-            v: VERSION,
-            ok: true,
-            status: None,
-            usage: None,
-            antigravity: Some(a.clone()),
-            error: None,
-        },
-        Response::Err(f) => ResponseFrame {
-            v: VERSION,
-            ok: false,
-            status: None,
-            usage: None,
-            antigravity: None,
-            error: Some(f.clone()),
-        },
-    };
+    let mut frame = ResponseFrame::ok();
+    match response {
+        Response::Ok(s) => frame.status = Some(s.clone()),
+        Response::Usage(u) => frame.usage = Some(u.clone()),
+        Response::Antigravity(a) => frame.antigravity = Some(a.clone()),
+        Response::Chats(c) => frame.chats = Some(c.clone()),
+        Response::Chat(c) => frame.chat = Some(c.clone()),
+        Response::Err(f) => {
+            frame.ok = false;
+            frame.error = Some(f.clone());
+        }
+    }
     let mut out = serde_json::to_vec(&frame).unwrap_or_default();
     out.push(b'\n');
     out
@@ -610,13 +670,20 @@ mod tests {
             Request::DeleteKey { id: id("relay") },
             Request::ConnectClaude { enabled: true },
             Request::Usage { since_ms: 1 },
+            Request::Chats { limit: Some(20) },
+            Request::Chats { limit: None },
+            Request::Chat {
+                session: "s-1".into(),
+                agent: Some("a1".into()),
+            },
             Request::SetAntigravity {
-                settings: Antigravity {
+                settings: Box::new(Antigravity {
                     compact: true,
                     compact_model: Some("gemini-flash-latest".into()),
                     advisor_thought_level: Some("xhigh".into()),
+                    min_left: Some(20),
                     ..Antigravity::default()
-                },
+                }),
             },
             Request::Antigravity,
             Request::DecideOffload {
@@ -694,11 +761,41 @@ mod tests {
                 since_ms: 5,
                 ..Report::default()
             })),
+            Response::Chats(vec![ChatSummary {
+                session: "s-1".into(),
+                dir: "-Users-me-proj".into(),
+                title: Some("Fix it".into()),
+                updated_ms: 5,
+                agents: 1,
+                ..ChatSummary::default()
+            }]),
+            Response::Chat(Box::new(ChatDetail {
+                agents: vec![AgentSummary {
+                    id: "a1".into(),
+                    agent_type: Some("Explore".into()),
+                    ..AgentSummary::default()
+                }],
+                transcript: Transcript {
+                    items: vec![Item::Tool {
+                        id: "t1".into(),
+                        name: "Bash".into(),
+                        summary: "ls".into(),
+                        input: "{}".into(),
+                        result: Some("ok".into()),
+                        error: false,
+                        agent: None,
+                        at_ms: Some(1),
+                    }],
+                    earlier: 3,
+                },
+                ..ChatDetail::default()
+            })),
             Response::Antigravity(Box::new(AntigravityReport {
                 entries: vec![OffloadEntry {
                     id: 1,
                     at_ms: 2,
-                    kind: TaskKind::Compact,
+                    kind: TaskKind::Utility,
+                    agent: Some("title".into()),
                     session: Some("s".into()),
                     project: None,
                     model: Some("claude-sonnet-5".into()),
@@ -715,6 +812,7 @@ mod tests {
                     waited_ms: 0,
                     duration_ms: 5,
                     error: None,
+                    fallback: Some("Claude and GPT models: 10% left this week".into()),
                     steps: vec![
                         Step::Thought {
                             text: "Look.".into(),

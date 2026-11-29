@@ -334,6 +334,63 @@ fn the_turn_is_traced() {
 }
 
 #[test]
+fn blocked_calls_are_counted_and_later_turns_added() {
+    let tool = |id: &str, status: &str, denied: bool| Step::Tool {
+        id: id.into(),
+        title: "File ../other/x.md".into(),
+        kind: "read".into(),
+        status: status.into(),
+        paths: Vec::new(),
+        denied,
+    };
+    let mut a = Answer {
+        denied: 1,
+        tool_calls: 4,
+        usage: Usage {
+            input: 10,
+            ..Usage::default()
+        },
+        steps: vec![
+            tool("1", "failed", true),
+            tool("2", "failed", false),
+            tool("3", "failed", false),
+            tool("4", "completed", false),
+        ],
+        ..Answer::default()
+    };
+    assert_eq!(a.blocked(), 3, "a sandboxed read fails without asking");
+    assert_eq!(a.final_text().trim(), "");
+    a.and_then(Answer {
+        text: "Advice.".into(),
+        usage: Usage {
+            input: 5,
+            output: 2,
+            ..Usage::default()
+        },
+        steps: vec![Step::Message {
+            text: "Advice.".into(),
+        }],
+        stop_reason: "end_turn".into(),
+        ..Answer::default()
+    });
+    assert_eq!(a.final_text(), "Advice.");
+    assert_eq!((a.usage.input, a.usage.output, a.tool_calls), (15, 2, 4));
+    assert_eq!(a.steps.len(), 5);
+    assert_eq!(a.stop_reason, "end_turn");
+
+    let mut full = Answer::default();
+    for i in 0..MAX_STEPS - 2 {
+        full.trace_tool(&json!({"toolCallId": i.to_string(), "title": "t"}));
+    }
+    full.and_then(Answer {
+        steps: vec![tool("a", "completed", false); 5],
+        ..Answer::default()
+    });
+    assert_eq!(full.steps.len(), MAX_STEPS);
+    assert_eq!(full.steps.last(), Some(&Step::Cut));
+}
+
+#[test]
 fn the_trace_is_bounded() {
     let mut a = Answer::default();
     let big = "x".repeat(MAX_TRACE_TEXT - 3);

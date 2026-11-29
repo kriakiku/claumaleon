@@ -4,8 +4,8 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use anyhow::{Context, Result, bail};
 use claumaleon_control::{
-    AntigravityReport, ApiKey, MAX_RESPONSE_FRAME, OffloadState, Request, Response, Status, Step,
-    decode_response, encode_request,
+    AntigravityReport, ApiKey, ChatDetail, Item, MAX_RESPONSE_FRAME, OffloadState, Request,
+    Response, Status, Step, decode_response, encode_request,
 };
 use claumaleon_route::{ModelPattern, Provider, ProviderId, Route, Target};
 use claumaleon_usage::{Group, Limits, Quota, Report, Row, Window};
@@ -19,17 +19,16 @@ use crate::{AntigravityArgs, ProviderArgs};
 async fn call(paths: &Paths, request: &Request) -> Result<Status> {
     match exchange(paths, request).await? {
         Response::Ok(status) => Ok(status),
-        Response::Usage(_) => bail!("the daemon answered with a usage report"),
-        Response::Antigravity(_) => bail!("the daemon answered with an antigravity report"),
         Response::Err(f) => bail!("{}", f.message),
+        _ => bail!("the daemon answered something else"),
     }
 }
 
 async fn antigravity_call(paths: &Paths, request: &Request) -> Result<AntigravityReport> {
     match exchange(paths, request).await? {
         Response::Antigravity(r) => Ok(*r),
-        Response::Ok(_) | Response::Usage(_) => bail!("the daemon answered something else"),
         Response::Err(f) => bail!("{}", f.message),
+        _ => bail!("the daemon answered something else"),
     }
 }
 
@@ -209,8 +208,8 @@ pub async fn usage(paths: &Paths, hours: u64) -> Result<()> {
     let since_ms = u64::try_from(now)?.saturating_sub(hours.saturating_mul(3_600_000));
     let report = match exchange(paths, &Request::Usage { since_ms }).await? {
         Response::Usage(r) => r,
-        Response::Ok(_) | Response::Antigravity(_) => bail!("the daemon answered something else"),
         Response::Err(f) => bail!("{}", f.message),
+        _ => bail!("the daemon answered something else"),
     };
     print_usage(&report, hours);
     Ok(())
@@ -309,10 +308,12 @@ fn on(b: bool) -> &'static str {
 fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
     let a = &s.antigravity;
     println!(
-        "compact: {}  advisor: {}  explore: {}  auto-approve: {}",
+        "compact: {}  advisor: {}  explore: {}  plan: {}  utility: {}  auto-approve: {}",
         on(a.compact),
         on(a.advisor),
         on(a.explore),
+        on(a.plan),
+        on(a.utility),
         on(a.auto_approve)
     );
     println!(
@@ -340,6 +341,13 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
         };
         format!("{model}, thinking {}", task.thought_level)
     };
+    let chain = |tasks: Vec<claumaleon_route::TaskModel>| {
+        tasks
+            .into_iter()
+            .map(shown)
+            .collect::<Vec<_>>()
+            .join("; then ")
+    };
     println!(
         "files:   {}",
         if a.project_files {
@@ -348,11 +356,23 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
             "none; the transcript only"
         }
     );
-    println!("compact: {}", shown(a.compact_task()));
-    println!("advisor: {}", shown(a.advisor_task()));
+    println!("compact: {}", chain(a.compact_chain()));
+    println!("advisor: {}", chain(a.advisor_chain()));
     println!(
         "explore: {} (reads the project's files)",
-        shown(a.explore_task())
+        chain(a.explore_chain())
+    );
+    println!(
+        "plan:    {} (reads the project's files)",
+        chain(a.plan_chain())
+    );
+    println!(
+        "utility: {} (titles, labels, recaps; never asked about)",
+        chain(a.utility_chain())
+    );
+    println!(
+        "limits:  a model is passed over below {:.0}% of its Antigravity limits left, 5-hour or weekly",
+        a.min_left_fraction() * 100.0
     );
     if let Some(g) = &r.agent {
         match &g.error {
@@ -398,7 +418,9 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
         println!(
             "  #{:<4} {:<8} {:<9} {:<20} {:>8} in {:>8} out {:>6.1}s  {}",
             e.id,
-            format!("{:?}", e.kind).to_lowercase(),
+            e.agent
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", e.kind).to_lowercase()),
             state,
             project,
             tokens(e.tokens.input),
@@ -449,12 +471,54 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 explore,
                 explore_model,
                 explore_thinking,
+                compact_fallback_model,
+                compact_fallback_thinking,
+                advisor_fallback_model,
+                advisor_fallback_thinking,
+                explore_fallback_model,
+                explore_fallback_thinking,
+                plan,
+                utility,
+                plan_model,
+                plan_thinking,
+                utility_model,
+                utility_thinking,
+                plan_fallback_model,
+                plan_fallback_thinking,
+                utility_fallback_model,
+                utility_fallback_thinking,
+                min_left,
             } = *set;
             let a = call(paths, &Request::Status).await?.antigravity;
+            let min_left = match choice(min_left, a.min_left.map(|m| m.to_string())) {
+                Some(m) => Some(
+                    m.parse::<u8>()
+                        .ok()
+                        .filter(|m| *m <= 100)
+                        .context("--min-left is a percentage from 0 to 100")?,
+                ),
+                None => None,
+            };
             let settings = claumaleon_route::Antigravity {
                 compact: switch_flag(compact, a.compact),
                 advisor: switch_flag(advisor, a.advisor),
                 explore: switch_flag(explore, a.explore),
+                plan: switch_flag(plan, a.plan),
+                utility: switch_flag(utility, a.utility),
+                plan_model: choice(plan_model, a.plan_model),
+                plan_thought_level: choice(plan_thinking, a.plan_thought_level),
+                utility_model: choice(utility_model, a.utility_model),
+                utility_thought_level: choice(utility_thinking, a.utility_thought_level),
+                plan_fallback_model: choice(plan_fallback_model, a.plan_fallback_model),
+                plan_fallback_thought_level: choice(
+                    plan_fallback_thinking,
+                    a.plan_fallback_thought_level,
+                ),
+                utility_fallback_model: choice(utility_fallback_model, a.utility_fallback_model),
+                utility_fallback_thought_level: choice(
+                    utility_fallback_thinking,
+                    a.utility_fallback_thought_level,
+                ),
                 auto_approve: switch_flag(auto_approve, a.auto_approve),
                 api_key: switch_flag(api_key, a.api_key),
                 project_files: switch_flag(project_files, a.project_files),
@@ -464,9 +528,31 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 advisor_thought_level: choice(advisor_thinking, a.advisor_thought_level),
                 explore_model: choice(explore_model, a.explore_model),
                 explore_thought_level: choice(explore_thinking, a.explore_thought_level),
+                compact_fallback_model: choice(compact_fallback_model, a.compact_fallback_model),
+                compact_fallback_thought_level: choice(
+                    compact_fallback_thinking,
+                    a.compact_fallback_thought_level,
+                ),
+                advisor_fallback_model: choice(advisor_fallback_model, a.advisor_fallback_model),
+                advisor_fallback_thought_level: choice(
+                    advisor_fallback_thinking,
+                    a.advisor_fallback_thought_level,
+                ),
+                explore_fallback_model: choice(explore_fallback_model, a.explore_fallback_model),
+                explore_fallback_thought_level: choice(
+                    explore_fallback_thinking,
+                    a.explore_fallback_thought_level,
+                ),
+                min_left,
                 ..Default::default()
             };
-            call(paths, &Request::SetAntigravity { settings }).await?;
+            call(
+                paths,
+                &Request::SetAntigravity {
+                    settings: Box::new(settings),
+                },
+            )
+            .await?;
             antigravity_call(paths, &Request::Antigravity).await?
         }
         Some(C::Approve { id }) => {
@@ -507,6 +593,9 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 .context("no such entry")?;
             if let Some(model) = &e.agent_model {
                 println!("answered by {model}");
+            }
+            if let Some(why) = &e.fallback {
+                println!("fell back because {why}");
             }
             if let Some(dir) = &e.files {
                 println!("could read {dir}; {} tool call(s)", e.tool_calls);
@@ -555,6 +644,129 @@ fn print_steps(steps: &[Step]) {
                 }
             }
             Step::Cut => println!("[… later steps not kept]"),
+        }
+    }
+}
+
+fn ago(ms: u64, now_ms: u64) -> String {
+    let mins = now_ms.saturating_sub(ms) / 60_000;
+    match mins {
+        0 => "now".to_owned(),
+        1..60 => format!("{mins}m ago"),
+        60..1440 => format!("{}h ago", mins / 60),
+        _ => format!("{}d ago", mins / 1440),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Lists Claude Code's chats, or shows one (`session`) or one of its subagents (`agent`).
+pub async fn chats(
+    paths: &Paths,
+    session: Option<String>,
+    agent: Option<String>,
+    limit: Option<u32>,
+) -> Result<()> {
+    let now = now_ms();
+    let Some(session) = session else {
+        let list = match exchange(paths, &Request::Chats { limit }).await? {
+            Response::Chats(l) => l,
+            Response::Err(f) => bail!("{}", f.message),
+            _ => bail!("the daemon answered something else"),
+        };
+        for c in list {
+            let project = c.project.as_deref().unwrap_or(&c.dir);
+            let project = project.rsplit('/').next().unwrap_or(project);
+            let title = c
+                .title
+                .or(c.last_prompt)
+                .unwrap_or_else(|| "(untitled)".into());
+            println!(
+                "{} {:<36} {:>8}  {:<18} {:>3} agents  {}",
+                if c.active { "●" } else { " " },
+                c.session,
+                ago(c.updated_ms, now),
+                project,
+                c.agents,
+                title.chars().take(60).collect::<String>(),
+            );
+        }
+        return Ok(());
+    };
+    let detail = match exchange(paths, &Request::Chat { session, agent }).await? {
+        Response::Chat(d) => d,
+        Response::Err(f) => bail!("{}", f.message),
+        _ => bail!("the daemon answered something else"),
+    };
+    print_chat(&detail, now);
+    Ok(())
+}
+
+fn print_chat(d: &ChatDetail, now: u64) {
+    let c = &d.chat;
+    println!(
+        "{} — {}",
+        c.title.as_deref().unwrap_or("(untitled)"),
+        c.project.as_deref().unwrap_or(&c.dir)
+    );
+    if !d.agents.is_empty() {
+        println!("subagents (newest first):");
+        for a in &d.agents {
+            println!(
+                "  {} {:<18} {:>8}  {:<18} {}{}",
+                if a.active { "●" } else { " " },
+                a.id,
+                ago(a.updated_ms, now),
+                a.agent_type.as_deref().unwrap_or("?"),
+                a.description.as_deref().unwrap_or_default(),
+                a.workflow
+                    .as_deref()
+                    .map(|w| format!(" [{w}]"))
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    match &d.agent {
+        Some(a) => println!("--- subagent {a} ---"),
+        None => println!("--- chat ---"),
+    }
+    if d.transcript.earlier > 0 {
+        println!("[… {} earlier items]", d.transcript.earlier);
+    }
+    let short = |s: &str, n: usize| -> String {
+        let s: String = s.chars().take(n).collect();
+        s.replace('\n', "\n    ")
+    };
+    for item in &d.transcript.items {
+        match item {
+            Item::User { text, .. } => println!("> {}", short(text, 2000)),
+            Item::Assistant { text, .. } => println!("{}", short(text, 4000)),
+            Item::Thinking { text } if text.is_empty() => println!("[thinks]"),
+            Item::Thinking { text } => println!("[thinks] {}", short(text, 300)),
+            Item::Tool {
+                name,
+                summary,
+                result,
+                error,
+                agent,
+                ..
+            } => {
+                let state = match (result, error) {
+                    (None, _) => " (running)",
+                    (Some(_), true) => " (error)",
+                    _ => "",
+                };
+                let started = agent
+                    .as_deref()
+                    .map(|a| format!(" -> subagent {a}"))
+                    .unwrap_or_default();
+                println!("[{name}] {summary}{state}{started}");
+            }
+            Item::Note { text } => println!("[note] {}", short(text, 120)),
         }
     }
 }
