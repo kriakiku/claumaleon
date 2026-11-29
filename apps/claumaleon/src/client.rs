@@ -288,11 +288,20 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
             ""
         }
     );
-    println!(
-        "model:   {}  thinking: {}",
-        a.model.as_deref().unwrap_or("agent default"),
-        a.thought_level.as_deref().unwrap_or("agent default")
-    );
+    let aliases = r
+        .agent
+        .as_ref()
+        .map(|g| g.aliases.as_slice())
+        .unwrap_or_default();
+    let shown = |task: claumaleon_route::TaskModel| {
+        let model = match aliases.iter().find(|c| c.value == task.model) {
+            Some(c) => format!("{} ({})", task.model, c.name),
+            None => task.model,
+        };
+        format!("{model}, thinking {}", task.thought_level)
+    };
+    println!("compact: {}", shown(a.compact_task()));
+    println!("advisor: {}", shown(a.advisor_task()));
     if let Some(g) = &r.agent {
         match &g.error {
             Some(e) => println!("agent:   {e}"),
@@ -315,6 +324,13 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
                     .join(", ")
             };
             println!("models:  {}", values(&g.models));
+            let aliases = g
+                .aliases
+                .iter()
+                .map(|c| format!("{} -> {}", c.value, c.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("aliases: {aliases}");
             println!("levels:  {}", values(&g.thought_levels));
         }
     }
@@ -354,7 +370,7 @@ fn switch_flag(v: Option<String>, current: bool) -> bool {
     v.map_or(current, |v| v == "on")
 }
 
-/// Empty means the agent's default.
+/// Empty or `default` means the built-in default.
 fn choice(v: Option<String>, current: Option<String>) -> Option<String> {
     match v {
         Some(v) if v.is_empty() || v == "default" => None,
@@ -372,8 +388,10 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
             advisor,
             auto_approve,
             api_key,
-            model,
-            thinking,
+            compact_model,
+            compact_thinking,
+            advisor_model,
+            advisor_thinking,
         }) => {
             let a = call(paths, &Request::Status).await?.antigravity;
             let settings = claumaleon_route::Antigravity {
@@ -381,8 +399,11 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 advisor: switch_flag(advisor, a.advisor),
                 auto_approve: switch_flag(auto_approve, a.auto_approve),
                 api_key: switch_flag(api_key, a.api_key),
-                model: choice(model, a.model),
-                thought_level: choice(thinking, a.thought_level),
+                compact_model: choice(compact_model, a.compact_model),
+                compact_thought_level: choice(compact_thinking, a.compact_thought_level),
+                advisor_model: choice(advisor_model, a.advisor_model),
+                advisor_thought_level: choice(advisor_thinking, a.advisor_thought_level),
+                ..Default::default()
             };
             call(paths, &Request::SetAntigravity { settings }).await?;
             antigravity_call(paths, &Request::Antigravity).await?

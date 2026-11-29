@@ -11,6 +11,7 @@
 - Advisor emulation for providers that cannot run Anthropic's advisor tool.
 - Token and cost accounting per provider, model, kind of task and chat; Usage tab and menu summary.
 - CI, tag-driven releases on GitHub, updates through Sparkle.
+- The dotfiles mitmproxy setup (`claude-mode`, `claude-proxy` LaunchAgent) removed; claumaleon replaces it.
 - Compaction and advisor consultations handed to Antigravity (`agy acp`), with approval, auto-approve and a history in the app.
 
 ## Stage 2: models
@@ -23,7 +24,6 @@
 
 - Last error kind per provider in the status.
 - Debug dump with credentials redacted, switched on from the UI.
-- Replace the dotfiles mitmproxy setup (`claude-mode`, `claude-proxy` LaunchAgent) once development is finished.
 - Developer ID signing and notarization for releases (the workflow is ready; it needs the certificate secrets), so the Keychain never prompts after updates.
 
 ## Open ideas

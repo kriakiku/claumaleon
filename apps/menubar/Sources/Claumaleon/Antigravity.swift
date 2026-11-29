@@ -10,15 +10,25 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
     var autoApprove = false
     /// Sign in with the stored Gemini API key instead of the Google account.
     var apiKey = false
-    /// nil: the agent's default.
-    var model: String?
-    var thoughtLevel: String?
+    /// Per task; nil: the default (`defaultCompact` / `defaultAdvisor`). A model may be a
+    /// `…-latest` alias such as `claude-opus-latest`.
+    var compactModel: String?
+    var compactThoughtLevel: String?
+    var advisorModel: String?
+    var advisorThoughtLevel: String?
+
+    /// crates/route `DEFAULT_COMPACT` / `DEFAULT_ADVISOR`.
+    static let defaultCompact = (model: "gemini-neon-latest", level: "low")
+    static let defaultAdvisor = (model: "gemini-neon-latest", level: "high")
 
     enum CodingKeys: String, CodingKey {
-        case compact, advisor, model
+        case compact, advisor
         case autoApprove = "auto_approve"
         case apiKey = "api_key"
-        case thoughtLevel = "thought_level"
+        case compactModel = "compact_model"
+        case compactThoughtLevel = "compact_thought_level"
+        case advisorModel = "advisor_model"
+        case advisorThoughtLevel = "advisor_thought_level"
     }
 
     init() {}
@@ -29,16 +39,20 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         advisor = try c.decodeIfPresent(Bool.self, forKey: .advisor) ?? false
         autoApprove = try c.decodeIfPresent(Bool.self, forKey: .autoApprove) ?? false
         apiKey = try c.decodeIfPresent(Bool.self, forKey: .apiKey) ?? false
-        model = try c.decodeIfPresent(String.self, forKey: .model)
-        thoughtLevel = try c.decodeIfPresent(String.self, forKey: .thoughtLevel)
+        compactModel = try c.decodeIfPresent(String.self, forKey: .compactModel)
+        compactThoughtLevel = try c.decodeIfPresent(String.self, forKey: .compactThoughtLevel)
+        advisorModel = try c.decodeIfPresent(String.self, forKey: .advisorModel)
+        advisorThoughtLevel = try c.decodeIfPresent(String.self, forKey: .advisorThoughtLevel)
     }
 
     var json: [String: Any] {
         var out: [String: Any] = [
             "compact": compact, "advisor": advisor, "auto_approve": autoApprove, "api_key": apiKey,
         ]
-        if let model { out["model"] = model }
-        if let thoughtLevel { out["thought_level"] = thoughtLevel }
+        if let compactModel { out["compact_model"] = compactModel }
+        if let compactThoughtLevel { out["compact_thought_level"] = compactThoughtLevel }
+        if let advisorModel { out["advisor_model"] = advisorModel }
+        if let advisorThoughtLevel { out["advisor_thought_level"] = advisorThoughtLevel }
         return out
     }
 
@@ -135,6 +149,8 @@ struct AgentState: Decodable, Hashable, Sendable {
     let version: String?
     let plan: String?
     let models: [AgentChoice]
+    /// `…-latest` aliases; each name is the model the alias stands for.
+    let aliases: [AgentChoice]
     let thoughtLevels: [AgentChoice]
     /// nil until checked.
     let signedIn: Bool?
@@ -143,7 +159,7 @@ struct AgentState: Decodable, Hashable, Sendable {
     let error: String?
 
     enum CodingKeys: String, CodingKey {
-        case path, version, plan, models, error
+        case path, version, plan, models, aliases, error
         case checkedMs = "checked_ms"
         case thoughtLevels = "thought_levels"
         case signedIn = "signed_in"
@@ -157,6 +173,7 @@ struct AgentState: Decodable, Hashable, Sendable {
         version = try c.decodeIfPresent(String.self, forKey: .version)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
         models = try c.decodeIfPresent([AgentChoice].self, forKey: .models) ?? []
+        aliases = try c.decodeIfPresent([AgentChoice].self, forKey: .aliases) ?? []
         thoughtLevels = try c.decodeIfPresent([AgentChoice].self, forKey: .thoughtLevels) ?? []
         signedIn = try c.decodeIfPresent(Bool.self, forKey: .signedIn)
         signingIn = try c.decodeIfPresent(Bool.self, forKey: .signingIn) ?? false
@@ -253,24 +270,14 @@ struct AntigravityTab: View {
             .disabled(!state.running || state.busy)
             Spacer()
             VStack(alignment: .leading, spacing: 6) {
-                Picker("Model", selection: Binding(
-                    get: { settings.model ?? "" },
-                    set: { v in change { $0.model = v.isEmpty ? nil : v } }
-                )) {
-                    Text("Agent default").tag("")
-                    ForEach(choices(report?.agent?.models, current: settings.model), id: \.value) {
-                        Text($0.name).tag($0.value)
-                    }
-                }
-                Picker("Thinking", selection: Binding(
-                    get: { settings.thoughtLevel ?? "" },
-                    set: { v in change { $0.thoughtLevel = v.isEmpty ? nil : v } }
-                )) {
-                    Text("Agent default").tag("")
-                    ForEach(choices(report?.agent?.thoughtLevels, current: settings.thoughtLevel), id: \.value) {
-                        Text($0.name).tag($0.value)
-                    }
-                }
+                taskPickers(
+                    "Compaction", model: \.compactModel, level: \.compactThoughtLevel,
+                    defaults: AntigravitySettings.defaultCompact
+                )
+                taskPickers(
+                    "Advisor", model: \.advisorModel, level: \.advisorThoughtLevel,
+                    defaults: AntigravitySettings.defaultAdvisor
+                )
                 HStack(spacing: 6) {
                     Spacer()
                     if probing { ProgressView().controlSize(.small) }
@@ -279,7 +286,57 @@ struct AntigravityTab: View {
                         .help("Start agy once to check it and list its models")
                 }
             }
-            .frame(width: 320)
+            .frame(width: 340)
+        }
+    }
+
+    private func optional(_ key: WritableKeyPath<AntigravitySettings, String?>) -> Binding<String> {
+        Binding(
+            get: { settings[keyPath: key] ?? "" },
+            set: { v in change { $0[keyPath: key] = v.isEmpty ? nil : v } }
+        )
+    }
+
+    /// "Newest Claude Opus 5.5" for `claude-opus-latest`, from the agent's lists.
+    private func modelName(_ value: String) -> String {
+        let agent = report?.agent
+        let target = agent?.aliases.first(where: { $0.value == value })?.name
+        let name = { (v: String) in agent?.models.first(where: { $0.value == v })?.name ?? v }
+        if let target { return "Newest \(name(target))" }
+        return value.hasSuffix("-latest") ? "Newest \(value)" : name(value)
+    }
+
+    /// The model and thinking pickers of one task.
+    @ViewBuilder private func taskPickers(
+        _ title: String,
+        model: WritableKeyPath<AntigravitySettings, String?>,
+        level: WritableKeyPath<AntigravitySettings, String?>,
+        defaults: (model: String, level: String)
+    ) -> some View {
+        let agent = report?.agent
+        let current = settings[keyPath: model]
+        let aliases = choices(agent?.aliases, current: current.flatMap { $0.hasSuffix("-latest") ? $0 : nil })
+        let models = choices(agent?.models, current: current.flatMap { $0.hasSuffix("-latest") ? nil : $0 })
+        Text(title).font(.subheadline.weight(.semibold)).padding(.top, 4)
+        Picker("Model", selection: optional(model)) {
+            Text("Default: \(modelName(defaults.model))").tag("")
+            if !aliases.isEmpty {
+                Section("Always the newest") {
+                    ForEach(aliases, id: \.value) { Text(modelName($0.value)).tag($0.value) }
+                }
+            }
+            if !models.isEmpty {
+                Section("This version") {
+                    ForEach(models, id: \.value) { Text($0.name).tag($0.value) }
+                }
+            }
+        }
+        .help("A \"Newest\" model follows new versions, e.g. claude-opus-latest picks the latest Claude Opus")
+        Picker("Thinking", selection: optional(level)) {
+            Text("Default: \(defaults.level)").tag("")
+            ForEach(choices(agent?.thoughtLevels, current: settings[keyPath: level]), id: \.value) {
+                Text($0.name).tag($0.value)
+            }
         }
     }
 

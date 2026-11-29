@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use claumaleon_control::{AgentState, AntigravityReport, Approval, OffloadEntry, OffloadState};
 use claumaleon_proxy::{OffloadAnswer, OffloadJob, Offloader, Routing};
-use claumaleon_route::Antigravity;
+use claumaleon_route::{Antigravity, TaskModel};
 use claumaleon_secrets::SecretName;
 use claumaleon_usage::{TaskKind, Tokens};
 use tokio::sync::{Semaphore, oneshot};
@@ -66,8 +66,14 @@ pub struct AgentAnswer {
 /// Runs the agent (`agy acp` in claumaleon; a fake in tests).
 #[async_trait::async_trait]
 pub trait Agent: Send + Sync {
-    /// Runs `prompt` with `settings`' model and thinking level. Errors are for people.
-    async fn run(&self, prompt: &str, settings: &Antigravity) -> Result<AgentAnswer, String>;
+    /// Runs `prompt` with the task's model and thinking level, signed in as `settings` say.
+    /// The model may be a `…-latest` alias for the agent to resolve. Errors are for people.
+    async fn run(
+        &self,
+        prompt: &str,
+        task: &TaskModel,
+        settings: &Antigravity,
+    ) -> Result<AgentAnswer, String>;
     /// Starts the agent once, signed in as `settings` say, to see what it offers.
     async fn probe(&self, settings: &Antigravity) -> AgentState;
     /// Signs the agent in with a Google account in the browser; returns when it is done.
@@ -398,7 +404,14 @@ impl Offloader for Offloads {
 
         let _turn = self.inner.running.acquire().await.ok()?;
         let started = Instant::now();
-        let run = tokio::time::timeout(RUN_TIMEOUT, self.inner.agent.run(&job.prompt, &settings));
+        let task = match job.kind {
+            TaskKind::Advisor => settings.advisor_task(),
+            _ => settings.compact_task(),
+        };
+        let run = tokio::time::timeout(
+            RUN_TIMEOUT,
+            self.inner.agent.run(&job.prompt, &task, &settings),
+        );
         let outcome = match run.await {
             Ok(Ok(a)) if !a.text.trim().is_empty() => Ok(a),
             Ok(Ok(_)) => Err("the agent answered nothing".to_owned()),
@@ -450,12 +463,17 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Agent for Fake {
-        async fn run(&self, prompt: &str, settings: &Antigravity) -> Result<AgentAnswer, String> {
+        async fn run(
+            &self,
+            prompt: &str,
+            task: &TaskModel,
+            _: &Antigravity,
+        ) -> Result<AgentAnswer, String> {
             tokio::time::sleep(self.delay).await;
             assert!(prompt.starts_with("Summarize"));
             self.answer.map_err(str::to_owned).map(|t| AgentAnswer {
                 text: t.to_owned(),
-                model: settings.model.clone().unwrap_or("gemini-4-neon".into()),
+                model: format!("{}-{}", task.model, task.thought_level),
                 tokens: Tokens {
                     input: 10,
                     output: 2,
@@ -519,6 +537,7 @@ mod tests {
         assert_eq!(e.state, OffloadState::Done);
         assert_eq!(e.approval, Some(Approval::Auto));
         assert_eq!(e.answer.as_deref(), Some("Summary."));
+        assert_eq!(e.agent_model.as_deref(), Some("gemini-neon-latest-low"));
         assert_eq!(e.prompt_bytes, 20_009);
         assert!(e.prompt_preview.len() < 7000 && e.prompt_preview.contains("bytes …]"));
         assert!(
@@ -540,6 +559,7 @@ mod tests {
         o.decide(id, true);
         assert_eq!(run.await.unwrap().unwrap().text, "Advice.");
         let e = &o.report().entries[0];
+        assert_eq!(e.agent_model.as_deref(), Some("gemini-neon-latest-high"));
         assert_eq!(
             (e.state, e.approval),
             (OffloadState::Done, Some(Approval::User))

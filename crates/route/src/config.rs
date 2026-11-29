@@ -341,18 +341,85 @@ pub struct Antigravity {
     /// Sign the agent in with the stored Gemini API key instead of the Google account it is
     /// signed in with.
     pub api_key: bool,
-    /// Antigravity's model (its `model` session option); its own default when unset.
+    /// The model for compaction (Antigravity's `model` session option, or a `…-latest`
+    /// alias, see [`crate::models`]); [`DEFAULT_COMPACT`] when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_model: Option<String>,
+    /// The thinking level for compaction (the `thought_level` session option).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_thought_level: Option<String>,
+    /// The model for advisor consultations; [`DEFAULT_ADVISOR`] when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisor_model: Option<String>,
+    /// The thinking level for advisor consultations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisor_thought_level: Option<String>,
+    /// Read for configurations written by 0.1.1 (one model for both tasks), then folded into
+    /// the per-task settings by [`Config::parse`]; never written.
+    #[serde(skip_serializing)]
     pub model: Option<String>,
-    /// Antigravity's thinking level (its `thought_level` session option).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// As `model`.
+    #[serde(skip_serializing)]
     pub thought_level: Option<String>,
+}
+
+/// The model and thinking level Antigravity uses for one kind of task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskModel {
+    /// A model of the agent, or a `…-latest` alias.
+    pub model: String,
+    /// A thinking level of the agent.
+    pub thought_level: String,
+}
+
+/// Compaction's default: the latest Gemini Neon, thinking little (a summary needs speed more
+/// than deliberation, and Claude Code waits for it).
+pub const DEFAULT_COMPACT: (&str, &str) = ("gemini-neon-latest", "low");
+
+/// Advisor consultations' default: the latest Gemini Neon, thinking hard.
+pub const DEFAULT_ADVISOR: (&str, &str) = ("gemini-neon-latest", "high");
+
+fn task(model: &Option<String>, level: &Option<String>, default: (&str, &str)) -> TaskModel {
+    TaskModel {
+        model: model.clone().unwrap_or_else(|| default.0.to_owned()),
+        thought_level: level.clone().unwrap_or_else(|| default.1.to_owned()),
+    }
 }
 
 impl Antigravity {
     /// Whether nothing is handed over and nothing is set.
     pub fn is_off(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The model and thinking level for compaction.
+    pub fn compact_task(&self) -> TaskModel {
+        task(
+            &self.compact_model,
+            &self.compact_thought_level,
+            DEFAULT_COMPACT,
+        )
+    }
+
+    /// The model and thinking level for advisor consultations.
+    pub fn advisor_task(&self) -> TaskModel {
+        task(
+            &self.advisor_model,
+            &self.advisor_thought_level,
+            DEFAULT_ADVISOR,
+        )
+    }
+
+    /// Folds 0.1.1's single `model` and `thought_level` into both tasks where they are unset.
+    fn fold_legacy(&mut self) {
+        if let Some(m) = self.model.take() {
+            self.compact_model.get_or_insert_with(|| m.clone());
+            self.advisor_model.get_or_insert(m);
+        }
+        if let Some(l) = self.thought_level.take() {
+            self.compact_thought_level.get_or_insert_with(|| l.clone());
+            self.advisor_thought_level.get_or_insert(l);
+        }
     }
 }
 
@@ -377,8 +444,9 @@ impl Config {
         if text.len() > MAX_CONFIG_BYTES {
             return Err(ConfigError::TooLarge);
         }
-        let config: Config =
+        let mut config: Config =
             toml::from_str(text).map_err(|e| ConfigError::Syntax(e.message().to_owned()))?;
+        config.antigravity.fold_legacy();
         config.validate()?;
         Ok(config)
     }
@@ -417,9 +485,17 @@ impl Config {
                 }
             }
         }
-        for value in [&self.antigravity.model, &self.antigravity.thought_level]
-            .into_iter()
-            .flatten()
+        let a = &self.antigravity;
+        for value in [
+            &a.compact_model,
+            &a.compact_thought_level,
+            &a.advisor_model,
+            &a.advisor_thought_level,
+            &a.model,
+            &a.thought_level,
+        ]
+        .into_iter()
+        .flatten()
         {
             check_text(value).map_err(|()| ConfigError::InvalidText("antigravity"))?;
         }
@@ -506,15 +582,33 @@ auth = "x-api-key"
     #[test]
     fn antigravity_settings_round_trip_and_are_checked() {
         let c = Config::parse(
-            "[antigravity]\ncompact = true\nauto_approve = true\nmodel = \"gemini-4-neon\"\n",
+            "[antigravity]\ncompact = true\nauto_approve = true\nadvisor_model = \"claude-opus-latest\"\n",
         )
         .unwrap();
         assert!(c.antigravity.compact && c.antigravity.auto_approve && !c.antigravity.advisor);
-        assert_eq!(c.antigravity.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(
+            c.antigravity.compact_task(),
+            TaskModel {
+                model: "gemini-neon-latest".into(),
+                thought_level: "low".into()
+            }
+        );
+        assert_eq!(c.antigravity.advisor_task().model, "claude-opus-latest");
+        assert_eq!(c.antigravity.advisor_task().thought_level, "high");
         assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
+
+        // 0.1.1 wrote one model for both tasks.
+        let old = Config::parse(
+            "[antigravity]\ncompact = true\nmodel = \"gemini-3.8-flash\"\nthought_level = \"medium\"\n",
+        )
+        .unwrap();
+        assert_eq!(old.antigravity.compact_task().model, "gemini-3.8-flash");
+        assert_eq!(old.antigravity.advisor_task().thought_level, "medium");
+        assert!(old.antigravity.model.is_none() && !old.to_toml().contains("\nmodel"));
+        assert_eq!(Config::parse(&old.to_toml()).unwrap(), old);
         assert!(!Config::default().to_toml().contains("antigravity"));
         assert_eq!(
-            Config::parse("[antigravity]\nmodel = \"two words\"\n"),
+            Config::parse("[antigravity]\ncompact_model = \"two words\"\n"),
             Err(ConfigError::InvalidText("antigravity"))
         );
         assert!(Config::parse("[antigravity]\nunknown = 1\n").is_err());

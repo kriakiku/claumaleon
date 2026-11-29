@@ -10,7 +10,7 @@ use std::sync::Arc;
 use claumaleon_acp::{AUTH_REQUIRED, AcpError, Client, Session, auth};
 use claumaleon_control::{AgentChoice, AgentState};
 use claumaleon_daemon::{Agent, AgentAnswer, gemini_key_name};
-use claumaleon_route::Antigravity;
+use claumaleon_route::{Antigravity, TaskModel, models};
 use claumaleon_secrets::SecretStore;
 use claumaleon_usage::Tokens;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -184,38 +184,31 @@ impl AgyAgent {
         })
     }
 
-    async fn answer(&self, prompt: &str, settings: &Antigravity) -> Result<AgentAnswer, String> {
+    async fn answer(
+        &self,
+        prompt: &str,
+        task: &TaskModel,
+        settings: &Antigravity,
+    ) -> Result<AgentAnswer, String> {
         let (mut agent, cwd) = self.connect(settings).await?;
         let c = &mut agent.client;
         let session = c.new_session(&cwd).await.map_err(|e| explain(&e))?;
-        if let Some(model) = &settings.model {
-            c.set_option(&session.id, "model", model)
-                .await
-                .map_err(|e| format!("model {model}: {}", explain(&e)))?;
-        }
-        if let Some(level) = &settings.thought_level {
-            c.set_option(&session.id, "thought_level", level)
-                .await
-                .map_err(|e| format!("thinking level {level}: {}", explain(&e)))?;
-        }
+        let offered = choices(&session, "model");
+        let model = models::resolve(&task.model, offered.iter().map(|m| m.value.as_str()))
+            .ok_or_else(|| format!("Antigravity offers no model for {}", task.model))?;
+        let level = &task.thought_level;
+        c.set_option(&session.id, "model", &model)
+            .await
+            .map_err(|e| format!("model {model}: {}", explain(&e)))?;
+        c.set_option(&session.id, "thought_level", level)
+            .await
+            .map_err(|e| format!("thinking level {level}: {}", explain(&e)))?;
         let answer = c
             .prompt(&session.id, prompt)
             .await
             .map_err(|e| explain(&e))?;
         let _ = c.close(&session.id).await;
-        let model = settings
-            .model
-            .clone()
-            .or_else(|| session.current("model").map(str::to_owned))
-            .unwrap_or_else(|| "antigravity".to_owned());
-        let level = settings
-            .thought_level
-            .clone()
-            .or_else(|| session.current("thought_level").map(str::to_owned));
-        let model = match level {
-            Some(l) => format!("{model}-{l}"),
-            None => model,
-        };
+        let model = format!("{model}-{level}");
         if let Some(error) = answer.text.trim().strip_prefix(EXECUTOR_ERROR) {
             let error = error.trim_start_matches(':').trim();
             return Err(format!(
@@ -273,6 +266,10 @@ impl AgyAgent {
             session.plan.clone()
         };
         state.models = choices(&session, "model");
+        state.aliases = models::aliases(state.models.iter().map(|m| m.value.as_str()))
+            .into_iter()
+            .map(|(value, name)| AgentChoice { value, name })
+            .collect();
         state.thought_levels = choices(&session, "thought_level");
         Ok(state)
     }
@@ -293,8 +290,13 @@ impl AgyAgent {
 
 #[async_trait::async_trait]
 impl Agent for AgyAgent {
-    async fn run(&self, prompt: &str, settings: &Antigravity) -> Result<AgentAnswer, String> {
-        self.answer(prompt, settings).await
+    async fn run(
+        &self,
+        prompt: &str,
+        task: &TaskModel,
+        settings: &Antigravity,
+    ) -> Result<AgentAnswer, String> {
+        self.answer(prompt, task, settings).await
     }
 
     async fn sign_in(&self) -> Result<(), String> {

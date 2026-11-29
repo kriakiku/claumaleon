@@ -16,6 +16,7 @@ impl Agent for NoAgent {
     async fn run(
         &self,
         _prompt: &str,
+        _task: &claumaleon_route::TaskModel,
         _settings: &claumaleon_route::Antigravity,
     ) -> Result<AgentAnswer, String> {
         Err("agy not found".into())
@@ -415,7 +416,8 @@ async fn antigravity_settings_are_stored_and_reported() {
     let settings = claumaleon_route::Antigravity {
         compact: true,
         auto_approve: true,
-        model: Some("gemini-3.8-flash".into()),
+        compact_model: Some("gemini-3.8-flash".into()),
+        advisor_model: Some("claude-opus-latest".into()),
         ..Default::default()
     };
     let st = ok(f
@@ -428,9 +430,10 @@ async fn antigravity_settings_are_stored_and_reported() {
     assert_eq!(st.offloads_pending, 0);
     let saved = std::fs::read_to_string(f.config_path()).unwrap();
     assert!(saved.contains("[antigravity]") && saved.contains("gemini-3.8-flash"));
+    assert!(saved.contains("advisor_model = \"claude-opus-latest\""));
 
     let bad = claumaleon_route::Antigravity {
-        model: Some("two words".into()),
+        advisor_thought_level: Some("two words".into()),
         ..Default::default()
     };
     match f

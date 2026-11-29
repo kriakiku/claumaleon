@@ -302,6 +302,9 @@ pub struct AgentState {
     /// The models it offers.
     #[serde(default)]
     pub models: Vec<AgentChoice>,
+    /// The `…-latest` aliases its models make; each choice's name is the model it stands for.
+    #[serde(default)]
+    pub aliases: Vec<AgentChoice>,
     /// The thinking levels it offers.
     #[serde(default)]
     pub thought_levels: Vec<AgentChoice>,
@@ -599,7 +602,8 @@ mod tests {
             Request::SetAntigravity {
                 settings: Antigravity {
                     compact: true,
-                    model: Some("gemini-4-neon".into()),
+                    compact_model: Some("gemini-flash-latest".into()),
+                    advisor_thought_level: Some("xhigh".into()),
                     ..Antigravity::default()
                 },
             },

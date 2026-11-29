@@ -97,12 +97,20 @@ enum AntigravityCommand {
         /// Sign in with the stored Gemini API key (`on`) or the Google account (`off`).
         #[arg(long, value_parser = ["on", "off"])]
         api_key: Option<String>,
-        /// The agent's model (see `probe`); `default` for the agent's own choice.
+        /// The model for compaction (see `probe --all`), or a `…-latest` alias such as
+        /// `gemini-neon-latest`; `default` for gemini-neon-latest.
         #[arg(long)]
-        model: Option<String>,
-        /// The thinking level (see `probe`); `default` for the agent's own choice.
+        compact_model: Option<String>,
+        /// The thinking level for compaction; `default` for low.
         #[arg(long)]
-        thinking: Option<String>,
+        compact_thinking: Option<String>,
+        /// The model for advisor consultations, or an alias such as `claude-opus-latest`;
+        /// `default` for gemini-neon-latest.
+        #[arg(long)]
+        advisor_model: Option<String>,
+        /// The thinking level for advisor consultations; `default` for high.
+        #[arg(long)]
+        advisor_thinking: Option<String>,
     },
     /// Let a waiting request go to Antigravity.
     Approve {
