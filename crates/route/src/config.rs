@@ -356,6 +356,16 @@ pub struct Antigravity {
     /// Let the agent read the project's files (Claude Code's working directory) to check
     /// facts the transcript leaves out; never to change them or run commands.
     pub project_files: bool,
+    /// More directories the agent may read (only read) whenever it reads files: absolute
+    /// paths the user picked, [`check_read_dir`]. A directory that does not exist then, `/` or
+    /// the home directory itself is skipped.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read_dirs: Vec<String>,
+    /// Whether the agent may also read `/tmp` and Claude Code's own folders (its transcripts
+    /// and memory, plans, skills, …: [`CLAUDE_READ_DIRS`]) whenever it reads files; on when
+    /// unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_dirs: Option<bool>,
     /// The model compaction prefers (Antigravity's `model` session option, or a `…-latest`
     /// alias, see [`crate::models`]); [`DEFAULT_COMPACT`] when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -502,10 +512,72 @@ fn chain(
     }
 }
 
+/// The longest directory path in [`Antigravity::read_dirs`], in bytes.
+pub const MAX_READ_DIR: usize = 1024;
+
+/// The directories Claude Code works with besides the project, relative to the home directory
+/// ([`Antigravity::claude_dirs`]): its transcripts, tool results and auto memory, plans,
+/// skills, plugins, agents, commands, to-dos and pasted files. Not `~/.claude` as a whole:
+/// its settings, shell snapshots and session environments may hold secrets.
+pub const CLAUDE_READ_DIRS: &[&str] = &[
+    ".claude/projects",
+    ".claude/plans",
+    ".claude/skills",
+    ".claude/plugins",
+    ".claude/agents",
+    ".claude/commands",
+    ".claude/todos",
+    ".claude/uploads",
+];
+
+/// The system directories read with [`Antigravity::claude_dirs`]: `/tmp` (on macOS
+/// `/private/tmp`), where Claude Code keeps its scratchpad and big tool outputs.
+pub const SYSTEM_READ_DIRS: &[&str] = &["/private/tmp"];
+
+/// Whether `dir` may be one of [`Antigravity::read_dirs`]: an absolute path of at most
+/// [`MAX_READ_DIR`] bytes without control characters, `.` or `..` parts, other than `/`.
+pub fn check_read_dir(dir: &str) -> Result<(), ConfigError> {
+    let bad = || ConfigError::InvalidText("read_dirs");
+    if dir.len() > MAX_READ_DIR || !dir.starts_with('/') || dir.chars().any(char::is_control) {
+        return Err(bad());
+    }
+    let parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() || parts.iter().any(|p| *p == "." || *p == "..") {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 impl Antigravity {
     /// Whether nothing is handed over and nothing is set.
     pub fn is_off(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether `/tmp` and Claude Code's folders are read too ([`Self::claude_dirs`]).
+    pub fn claude_dirs(&self) -> bool {
+        self.claude_dirs.unwrap_or(true)
+    }
+
+    /// Every directory the agent may read besides the task's own, `home` being the user's
+    /// home directory: [`SYSTEM_READ_DIRS`] and [`CLAUDE_READ_DIRS`] with [`Self::claude_dirs`],
+    /// then [`Self::read_dirs`], without repeats. Whether they exist is the caller's to check.
+    pub fn extra_read_dirs(&self, home: Option<&str>) -> Vec<String> {
+        let mut dirs: Vec<String> = Vec::new();
+        if self.claude_dirs() {
+            dirs.extend(SYSTEM_READ_DIRS.iter().map(|d| (*d).to_owned()));
+            if let Some(home) = home.filter(|h| h.starts_with('/')) {
+                let home = home.trim_end_matches('/');
+                dirs.extend(CLAUDE_READ_DIRS.iter().map(|d| format!("{home}/{d}")));
+            }
+        }
+        for d in &self.read_dirs {
+            let d = d.trim_end_matches('/');
+            if !d.is_empty() && !dirs.iter().any(|x| x == d) {
+                dirs.push(d.to_owned());
+            }
+        }
+        dirs
     }
 
     /// The share of a model's limits that must be left for it to be used, as a fraction.
@@ -709,6 +781,12 @@ impl Config {
         {
             check_text(value).map_err(|()| ConfigError::InvalidText("antigravity"))?;
         }
+        if a.read_dirs.len() > MAX_LIST {
+            return Err(ConfigError::TooMany("read_dirs"));
+        }
+        for dir in &a.read_dirs {
+            check_read_dir(dir)?;
+        }
         if a.min_left.is_some_and(|m| m > 100) {
             return Err(ConfigError::InvalidText("min_left"));
         }
@@ -894,6 +972,43 @@ auth = "x-api-key"
             Err(ConfigError::InvalidText("antigravity"))
         );
         assert!(Config::parse("[antigravity]\nunknown = 1\n").is_err());
+    }
+
+    #[test]
+    fn read_dirs_are_checked_and_claude_dirs_on_by_default() {
+        let c = Config::parse(
+            "[antigravity]\nread_dirs = [\"/Users/me/notes/\", \"/Users/me/Мои файлы\"]\n",
+        )
+        .unwrap();
+        let a = &c.antigravity;
+        assert!(a.claude_dirs());
+        let dirs = a.extra_read_dirs(Some("/Users/me"));
+        assert_eq!(dirs[0], "/private/tmp");
+        assert!(dirs.contains(&"/Users/me/.claude/projects".to_owned()));
+        assert!(
+            !dirs.contains(&"/Users/me/.claude".to_owned()),
+            "never its settings"
+        );
+        assert_eq!(
+            &dirs[dirs.len() - 2..],
+            ["/Users/me/notes", "/Users/me/Мои файлы"]
+        );
+        let off =
+            Config::parse("[antigravity]\nclaude_dirs = false\nread_dirs = [\"/private/tmp\"]\n")
+                .unwrap();
+        assert_eq!(
+            off.antigravity.extra_read_dirs(Some("/Users/me")),
+            ["/private/tmp"]
+        );
+        assert!(off.antigravity.extra_read_dirs(None).len() == 1);
+        let back = Config::parse(&c.to_toml()).unwrap();
+        assert_eq!(back.antigravity, c.antigravity);
+        for bad in ["relative", "/", "//", "/a/../b", "/a/./b", "/a\nb"] {
+            let text = format!("[antigravity]\nread_dirs = [{bad:?}]\n");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+        let many = vec!["\"/a\""; MAX_LIST + 1].join(",");
+        assert!(Config::parse(&format!("[antigravity]\nread_dirs = [{many}]\n")).is_err());
     }
 
     #[test]

@@ -356,6 +356,14 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
             "none; the transcript only"
         }
     );
+    let home = std::env::var("HOME").ok();
+    let more = a.extra_read_dirs(home.as_deref());
+    if !more.is_empty() {
+        println!(
+            "also:    {} (read whenever files are, if they exist)",
+            more.join(", ")
+        );
+    }
     println!("compact: {}", chain(a.compact_chain()));
     println!("advisor: {}", chain(a.advisor_chain()));
     println!(
@@ -464,6 +472,9 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 auto_approve,
                 api_key,
                 project_files,
+                read_dir,
+                forget_read_dir,
+                claude_dirs,
                 compact_model,
                 compact_thinking,
                 advisor_model,
@@ -499,7 +510,47 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 ),
                 None => None,
             };
+            let mut read_dirs = a.read_dirs.clone();
+            for dir in &forget_read_dir {
+                let full = std::path::absolute(dir).unwrap_or_else(|_| dir.clone());
+                let canonical = dir.canonicalize().ok();
+                read_dirs.retain(|d| {
+                    let d = std::path::Path::new(d);
+                    d != full && Some(d) != canonical.as_deref()
+                });
+            }
+            for dir in &read_dir {
+                let dir = dir
+                    .canonicalize()
+                    .with_context(|| format!("{}", dir.display()))?;
+                anyhow::ensure!(dir.is_dir(), "{} is not a directory", dir.display());
+                if let Some(home) = std::env::var_os("HOME")
+                    .and_then(|h| std::path::Path::new(&h).canonicalize().ok())
+                {
+                    anyhow::ensure!(
+                        !home.starts_with(&dir),
+                        "{} holds the home directory: Antigravity would see every file",
+                        dir.display()
+                    );
+                }
+                let dir = dir
+                    .to_str()
+                    .with_context(|| format!("{} is not UTF-8", dir.display()))?
+                    .to_owned();
+                claumaleon_route::check_read_dir(&dir)
+                    .with_context(|| format!("{dir} cannot be read by Antigravity"))?;
+                if !read_dirs.contains(&dir) {
+                    read_dirs.push(dir);
+                }
+            }
+            let claude_dirs = match claude_dirs.as_deref() {
+                Some("off") => Some(false),
+                Some(_) => None,
+                None => a.claude_dirs,
+            };
             let settings = claumaleon_route::Antigravity {
+                read_dirs,
+                claude_dirs,
                 compact: switch_flag(compact, a.compact),
                 advisor: switch_flag(advisor, a.advisor),
                 explore: switch_flag(explore, a.explore),
@@ -599,6 +650,9 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
             }
             if let Some(dir) = &e.files {
                 println!("could read {dir}; {} tool call(s)", e.tool_calls);
+            }
+            if !e.read_dirs.is_empty() {
+                println!("and also {}", e.read_dirs.join(", "));
             }
             println!(
                 "--- prompt ({} bytes) ---\n{}",

@@ -122,6 +122,16 @@ struct AntigravitySet {
     /// Let Antigravity read (only read) the project's files: `on` or `off`.
     #[arg(long, value_parser = ["on", "off"])]
     project_files: Option<String>,
+    /// Let Antigravity also read another directory whenever it reads files (repeatable).
+    #[arg(long, value_name = "DIR")]
+    read_dir: Vec<std::path::PathBuf>,
+    /// Stop reading a directory added with `--read-dir` (repeatable).
+    #[arg(long, value_name = "DIR")]
+    forget_read_dir: Vec<std::path::PathBuf>,
+    /// Let Antigravity also read /tmp and Claude Code's folders (transcripts, memory, plans,
+    /// skills, …) whenever it reads files: `on` (the default) or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    claude_dirs: Option<String>,
     /// The model compaction prefers (see `probe --all`), or a `…-latest` alias such as
     /// `gemini-neon-latest`; `default` for claude-opus-latest.
     #[arg(long)]

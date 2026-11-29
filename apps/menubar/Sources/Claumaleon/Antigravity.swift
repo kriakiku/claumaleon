@@ -1,6 +1,7 @@
 // Handing Claude Code's compaction, advisor, Explore and Plan subagent and background
 // (titles, labels, recaps) requests to Antigravity (`agy acp`): the settings, the history of what went there, and approving or refusing what waits.
 
+import AppKit
 import SwiftUI
 
 /// What is handed to Antigravity (crates/route `Antigravity`).
@@ -19,6 +20,10 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
     var apiKey = false
     /// Let the agent read (only read) the project's files.
     var projectFiles = false
+    /// More directories the agent may read whenever it reads files (absolute, canonical).
+    var readDirs: [String] = []
+    /// Also `/tmp` and Claude Code's folders; nil: on (crates/route `claude_dirs`).
+    var claudeDirs: Bool?
     /// Per task; nil: the default (`defaultCompact` / `defaultAdvisor`). A model may be a
     /// `…-latest` alias such as `claude-opus-latest`.
     var compactModel: String?
@@ -67,6 +72,8 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         case autoApprove = "auto_approve"
         case apiKey = "api_key"
         case projectFiles = "project_files"
+        case readDirs = "read_dirs"
+        case claudeDirs = "claude_dirs"
         case compactModel = "compact_model"
         case compactThoughtLevel = "compact_thought_level"
         case advisorModel = "advisor_model"
@@ -100,6 +107,8 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         autoApprove = try c.decodeIfPresent(Bool.self, forKey: .autoApprove) ?? false
         apiKey = try c.decodeIfPresent(Bool.self, forKey: .apiKey) ?? false
         projectFiles = try c.decodeIfPresent(Bool.self, forKey: .projectFiles) ?? false
+        readDirs = try c.decodeIfPresent([String].self, forKey: .readDirs) ?? []
+        claudeDirs = try c.decodeIfPresent(Bool.self, forKey: .claudeDirs)
         compactModel = try c.decodeIfPresent(String.self, forKey: .compactModel)
         compactThoughtLevel = try c.decodeIfPresent(String.self, forKey: .compactThoughtLevel)
         advisorModel = try c.decodeIfPresent(String.self, forKey: .advisorModel)
@@ -131,7 +140,9 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
             "utility": utility, "auto_approve": autoApprove,
             "api_key": apiKey,
             "project_files": projectFiles,
+            "read_dirs": readDirs,
         ]
+        if let claudeDirs { out["claude_dirs"] = claudeDirs }
         if let compactModel { out["compact_model"] = compactModel }
         if let compactThoughtLevel { out["compact_thought_level"] = compactThoughtLevel }
         if let advisorModel { out["advisor_model"] = advisorModel }
@@ -199,6 +210,8 @@ struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
     let agentModel: String?
     /// The project directory the agent could read.
     let files: String?
+    /// The other directories it could read.
+    let readDirs: [String]
     let toolCalls: Int
     let answerBytes: Int64
     let answer: String?
@@ -215,6 +228,7 @@ struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
         case id, kind, session, project, model, state, approval, answer, tokens, error, files, steps
         case fallback, agent
         case toolCalls = "tool_calls"
+        case readDirs = "read_dirs"
         case atMs = "at_ms"
         case promptBytes = "prompt_bytes"
         case promptPreview = "prompt_preview"
@@ -239,6 +253,7 @@ struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
         approval = try c.decodeIfPresent(String.self, forKey: .approval)
         agentModel = try c.decodeIfPresent(String.self, forKey: .agentModel)
         files = try c.decodeIfPresent(String.self, forKey: .files)
+        readDirs = try c.decodeIfPresent([String].self, forKey: .readDirs) ?? []
         toolCalls = try c.decodeIfPresent(Int.self, forKey: .toolCalls) ?? 0
         answerBytes = try c.decodeIfPresent(Int64.self, forKey: .answerBytes) ?? 0
         answer = try c.decodeIfPresent(String.self, forKey: .answer)
@@ -374,6 +389,13 @@ struct AntigravityTab: View {
     @Environment(AppState.self) private var state
     @State private var selection: OffloadEntry.ID?
     @State private var probing = false
+    @State private var section = Pane.requests
+
+    enum Pane: String, CaseIterable, Identifiable {
+        case requests = "Requests"
+        case settings = "Settings"
+        var id: Self { self }
+    }
 
     private var settings: AntigravitySettings { state.status?.antigravity ?? AntigravitySettings() }
     private var report: AntigravityReport? { state.antigravity }
@@ -382,14 +404,37 @@ struct AntigravityTab: View {
         VStack(alignment: .leading, spacing: 10) {
             AntigravityAccount()
             Divider()
-            settingsForm
-            Divider()
-            history
+            Picker("", selection: $section) {
+                ForEach(Pane.allCases) { s in
+                    if s == .requests, let n = pendingCount, n > 0 {
+                        Text("Requests (\(n) waiting)").tag(s)
+                    } else {
+                        Text(s.rawValue).tag(s)
+                    }
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 320)
+            .frame(maxWidth: .infinity)
+            switch section {
+            case .requests: history
+            case .settings:
+                ScrollView {
+                    settingsForm
+                        .padding(.trailing, 12)
+                        .padding(.bottom, 8)
+                }
+            }
         }
         .task {
             await state.loadAntigravity()
             if report?.agent == nil { await probe() }
         }
+    }
+
+    private var pendingCount: Int? {
+        report?.entries.filter(\.pending).count
     }
 
     private func change(_ edit: (inout AntigravitySettings) -> Void) {
@@ -409,92 +454,124 @@ struct AntigravityTab: View {
     }
 
     @ViewBuilder private var settingsForm: some View {
-        HStack(alignment: .top, spacing: 24) {
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle("Hand compaction to Antigravity", isOn: binding(\.compact))
-                    .help("Claude Code's /compact and auto-compaction are summarized by Antigravity instead of Claude")
-                Toggle("Hand advisor consultations to Antigravity", isOn: binding(\.advisor))
-                    .help("The advisor tool is answered by Antigravity; on the subscription the proxy emulates the tool for this")
-                Toggle("Hand Explore subagents to Antigravity", isOn: binding(\.explore))
-                    .help("Claude Code's Explore subagents (read-only searches) are done by Antigravity: it searches and reads the project's files itself (always, whatever the setting below; never changing them) and its report is the subagent's answer")
-                Toggle("Hand Plan subagents to Antigravity", isOn: binding(\.plan))
-                    .help("Claude Code's Plan subagents (read-only, they design an implementation plan) are done by Antigravity, as Explore")
-                Toggle("Hand titles, labels and recaps to Antigravity", isOn: binding(\.utility))
-                    .help("Claude Code's session titles and names, tool-call labels and the recap shown when you come back. Never asked about; the answer is checked against the format Claude Code expects, and anything else (or any other background request, such as permission checks) goes the usual way")
-                Toggle("Approve automatically", isOn: binding(\.autoApprove))
-                    .help("Without it, every request waits up to 2 minutes for your approval in the menu")
-                Toggle("Let Antigravity read the project's files", isOn: binding(\.projectFiles))
-                    .help("The agent works in the chat's project directory and may read its files (decision records, docs, code) to check facts. Writing and commands are refused and sandboxed. More of the project reaches Google, and requests take longer.")
-                Picker("Switch models below", selection: minLeftBinding) {
-                    ForEach([0, 5, 10, 15, 20, 25, 30, 50], id: \.self) { p in
-                        Text(p == 0 ? "never (until refused)" : "\(p)% left"
-                            + (p == AntigravitySettings.defaultMinLeft ? " (default)" : ""))
-                            .tag(p)
+        VStack(alignment: .leading, spacing: 14) {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Approve automatically", isOn: binding(\.autoApprove))
+                        .help("Without it, every request waits up to 2 minutes for your approval in the menu")
+                    Toggle("Let Antigravity read the project's files", isOn: binding(\.projectFiles))
+                        .help("The agent works in the chat's project directory and may read its files (decision records, docs, code) to check facts. Writing and commands are refused and sandboxed. More of the project reaches Google, and requests take longer.")
+                    ReadDirsEditor(settings: settings, change: change)
+                    HStack {
+                        Picker("Switch models below", selection: minLeftBinding) {
+                            ForEach([0, 5, 10, 15, 20, 25, 30, 50], id: \.self) { p in
+                                Text(p == 0 ? "never (until refused)" : "\(p)% left"
+                                    + (p == AntigravitySettings.defaultMinLeft ? " (default)" : ""))
+                                    .tag(p)
+                            }
+                        }
+                        .frame(maxWidth: 300)
+                        .help("Each task uses its model until less than this share of that model's Antigravity limits is left in the 5-hour or the weekly window, then its fallback; when both run low, the request goes the usual way")
+                        Spacer()
+                        if probing { ProgressView().controlSize(.small) }
+                        Button("Check Models") { Task { await probe() } }
+                            .disabled(probing || !state.running)
+                            .help("Start agy once to check it and list its models")
                     }
+                    Text(settings.projectFiles
+                        ? "Refused, expired and failed requests go the usual way. Antigravity sees the "
+                            + "conversation and may read the project's files, never change them or run commands."
+                        : "Refused, expired and failed requests go the usual way. Antigravity runs without "
+                            + "file or terminal access and sees only the conversation text.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .frame(maxWidth: 300)
-                .help("Each task uses its model until less than this share of that model's Antigravity limits is left in the 5-hour or the weekly window, then its fallback; when both run low, the request goes the usual way")
-                Text(settings.projectFiles
-                    ? "Refused, expired and failed requests go the usual way. Antigravity sees the "
-                        + "conversation and may read the project's files, never change them or run commands."
-                    : "Refused, expired and failed requests go the usual way. Antigravity runs without "
-                        + "file or terminal access and sees only the conversation text.")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(4)
+            } label: {
+                Text("General").font(.headline)
+            }
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 14, alignment: .top),
+                    GridItem(.flexible(), spacing: 14, alignment: .top),
+                ],
+                alignment: .leading,
+                spacing: 14
+            ) {
+                taskBlock(
+                    "Compaction", on: \.compact,
+                    about: "Claude Code's /compact and auto-compaction are summarized by Antigravity instead of Claude.",
+                    model: \.compactModel, level: \.compactThoughtLevel,
+                    defaults: AntigravitySettings.defaultCompact,
+                    fallbackModel: \.compactFallbackModel, fallbackLevel: \.compactFallbackThoughtLevel,
+                    fallbackDefaults: AntigravitySettings.defaultCompactFallback
+                )
+                taskBlock(
+                    "Advisor", on: \.advisor,
+                    about: "The advisor tool is answered by Antigravity; on the subscription the proxy emulates the tool for this.",
+                    model: \.advisorModel, level: \.advisorThoughtLevel,
+                    defaults: AntigravitySettings.defaultAdvisor,
+                    fallbackModel: \.advisorFallbackModel, fallbackLevel: \.advisorFallbackThoughtLevel,
+                    fallbackDefaults: AntigravitySettings.defaultAdvisorFallback
+                )
+                taskBlock(
+                    "Explore subagents", on: \.explore,
+                    about: "Read-only searches: Antigravity searches and reads the project's files itself (always, never changing them); its report is the subagent's answer.",
+                    model: \.exploreModel, level: \.exploreThoughtLevel,
+                    defaults: AntigravitySettings.defaultExplore,
+                    fallbackModel: \.exploreFallbackModel, fallbackLevel: \.exploreFallbackThoughtLevel,
+                    fallbackDefaults: AntigravitySettings.defaultExploreFallback
+                )
+                taskBlock(
+                    "Plan subagents", on: \.plan,
+                    about: "Read-only, they design an implementation plan; done by Antigravity as Explore.",
+                    model: \.planModel, level: \.planThoughtLevel,
+                    defaults: AntigravitySettings.defaultPlan,
+                    fallbackModel: \.planFallbackModel, fallbackLevel: \.planFallbackThoughtLevel,
+                    fallbackDefaults: AntigravitySettings.defaultPlanFallback
+                )
+                taskBlock(
+                    "Titles, labels and recaps", on: \.utility,
+                    about: "Session titles and names, tool-call labels and the recap shown when you come back. Never asked about; an answer in another format goes the usual way.",
+                    model: \.utilityModel, level: \.utilityThoughtLevel,
+                    defaults: AntigravitySettings.defaultUtility,
+                    fallbackModel: \.utilityFallbackModel, fallbackLevel: \.utilityFallbackThoughtLevel,
+                    fallbackDefaults: AntigravitySettings.defaultUtilityFallback
+                )
+            }
+        }
+        .disabled(!state.running || state.busy)
+    }
+
+    /// One task: its switch, what it does, its model and the fallback.
+    @ViewBuilder private func taskBlock(
+        _ title: String,
+        on: WritableKeyPath<AntigravitySettings, Bool>,
+        about: String,
+        model: WritableKeyPath<AntigravitySettings, String?>,
+        level: WritableKeyPath<AntigravitySettings, String?>,
+        defaults: (model: String, level: String),
+        fallbackModel: WritableKeyPath<AntigravitySettings, String?>,
+        fallbackLevel: WritableKeyPath<AntigravitySettings, String?>,
+        fallbackDefaults: (model: String, level: String)
+    ) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(about)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                taskPickers("", model: model, level: level, defaults: defaults)
+                taskPickers("", model: fallbackModel, level: fallbackLevel, defaults: fallbackDefaults, fallback: true)
             }
-            .disabled(!state.running || state.busy)
-            Spacer()
-            VStack(alignment: .leading, spacing: 6) {
-                taskPickers(
-                    "Compaction", model: \.compactModel, level: \.compactThoughtLevel,
-                    defaults: AntigravitySettings.defaultCompact
-                )
-                taskPickers(
-                    "then", model: \.compactFallbackModel, level: \.compactFallbackThoughtLevel,
-                    defaults: AntigravitySettings.defaultCompactFallback, fallback: true
-                )
-                taskPickers(
-                    "Advisor", model: \.advisorModel, level: \.advisorThoughtLevel,
-                    defaults: AntigravitySettings.defaultAdvisor
-                )
-                taskPickers(
-                    "then", model: \.advisorFallbackModel, level: \.advisorFallbackThoughtLevel,
-                    defaults: AntigravitySettings.defaultAdvisorFallback, fallback: true
-                )
-                taskPickers(
-                    "Explore", model: \.exploreModel, level: \.exploreThoughtLevel,
-                    defaults: AntigravitySettings.defaultExplore
-                )
-                taskPickers(
-                    "then", model: \.exploreFallbackModel, level: \.exploreFallbackThoughtLevel,
-                    defaults: AntigravitySettings.defaultExploreFallback, fallback: true
-                )
-                taskPickers(
-                    "Plan", model: \.planModel, level: \.planThoughtLevel,
-                    defaults: AntigravitySettings.defaultPlan
-                )
-                taskPickers(
-                    "then", model: \.planFallbackModel, level: \.planFallbackThoughtLevel,
-                    defaults: AntigravitySettings.defaultPlanFallback, fallback: true
-                )
-                taskPickers(
-                    "Titles and recaps", model: \.utilityModel, level: \.utilityThoughtLevel,
-                    defaults: AntigravitySettings.defaultUtility
-                )
-                taskPickers(
-                    "then", model: \.utilityFallbackModel, level: \.utilityFallbackThoughtLevel,
-                    defaults: AntigravitySettings.defaultUtilityFallback, fallback: true
-                )
-                HStack(spacing: 6) {
-                    Spacer()
-                    if probing { ProgressView().controlSize(.small) }
-                    Button("Check") { Task { await probe() } }
-                        .disabled(probing || !state.running)
-                        .help("Start agy once to check it and list its models")
-                }
-            }
-            .frame(width: 340)
+            .opacity(settings[keyPath: on] ? 1 : 0.55)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        } label: {
+            Toggle(isOn: binding(on)) { Text(title).font(.headline) }
+                .help("Hand \(title.lowercased()) to Antigravity")
         }
     }
 
@@ -535,7 +612,7 @@ struct AntigravityTab: View {
         let models = choices(agent?.models, current: current.flatMap { $0.hasSuffix("-latest") ? nil : $0 })
         if fallback {
             Text("When its limits run low").font(.caption).foregroundStyle(.secondary)
-        } else {
+        } else if !title.isEmpty {
             Text(title).font(.subheadline.weight(.semibold)).padding(.top, 4)
         }
         Picker(fallback ? "Fallback" : "Model", selection: optional(model)) {
@@ -595,7 +672,7 @@ struct AntigravityTab: View {
                 systemImage: "tray",
                 description: Text(settings.on
                     ? "Compaction, advisor and subagent requests will appear here."
-                    : "Turn on compaction, the advisor or subagents above.")
+                    : "Turn on compaction, the advisor or subagents under Settings.")
             )
             .frame(maxHeight: .infinity)
         } else {
@@ -687,6 +764,7 @@ struct OffloadDetail: View {
                     if entry.files != nil {
                         row("Project files", entry.toolCalls == 0 ? "allowed, none read" : "\(entry.toolCalls) tool call(s)")
                     }
+                    if !entry.readDirs.isEmpty { row("Also readable", entry.readDirs.joined(separator: "\n")) }
                     if let s = entry.session { row("Session", s) }
                     if entry.waitedMs > 0 { row("Waited", Fmt.duration(entry.waitedMs)) }
                     if entry.durationMs > 0 { row("Worked", Fmt.duration(entry.durationMs)) }
@@ -959,6 +1037,66 @@ struct PendingOffloads: View {
                 }
             }
             Divider()
+        }
+    }
+}
+
+/// The folders Antigravity may read besides the task's own: `/tmp` and Claude Code's folders
+/// (a switch), and the user's own picks.
+struct ReadDirsEditor: View {
+    let settings: AntigravitySettings
+    let change: ((inout AntigravitySettings) -> Void) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("Also let it read /tmp and Claude Code's folders", isOn: Binding(
+                get: { settings.claudeDirs ?? true },
+                set: { v in change { $0.claudeDirs = v ? nil : false } }
+            ))
+            .help("Whenever Antigravity reads files (Explore, Plan, and with project files compaction and the advisor), it may also read /tmp (Claude Code's scratchpad and big tool outputs) and ~/.claude's projects (transcripts, tool results, memory), plans, skills, plugins, agents, commands, to-dos and uploads. Never Claude Code's settings, shell snapshots or session environments.")
+            Text("More folders it may read:")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ForEach(settings.readDirs, id: \.self) { dir in
+                HStack(spacing: 4) {
+                    Image(systemName: "folder").foregroundStyle(.secondary)
+                    Text(dir)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(dir)
+                    Spacer(minLength: 4)
+                    Button {
+                        change { $0.readDirs.removeAll { $0 == dir } }
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Stop letting Antigravity read this folder")
+                }
+                .font(.caption)
+            }
+            Button("Add Folders…") { pick() }
+                .controlSize(.small)
+                .help("Antigravity may read (never change) these folders too, whenever it reads files. Never the home folder itself or a folder holding it.")
+        }
+        .frame(maxWidth: 360, alignment: .leading)
+    }
+
+    private func pick() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Allow Reading"
+        panel.message = "Folders Antigravity may read (never change)"
+        guard panel.runModal() == .OK else { return }
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
+        let picked = panel.urls
+            .map { $0.resolvingSymlinksInPath().path }
+            .filter { $0 != "/" && !(home == $0 || home.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/")) }
+        guard !picked.isEmpty else { NSSound.beep(); return }
+        change { s in
+            for dir in picked where !s.readDirs.contains(dir) { s.readDirs.append(dir) }
         }
     }
 }

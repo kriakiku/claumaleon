@@ -39,8 +39,8 @@ you need is in the transcript.";
 
 const COMPACT_FILES: &str = "Your working directory is the folder the conversation worked in. \
 Everything you need should be in the transcript; read a file there only when the transcript \
-leaves something the summary needs unclear. Files outside your working directory cannot be \
-read: do not try. Never change files or run commands: that is refused.";
+leaves something the summary needs unclear. Files outside your working directory (and the \
+directories named at the end, if any) cannot be read: do not try. Never change files or run commands: that is refused.";
 
 const NO_TOOLS: &str = "Do not use any tools and do not read or change files: answer from the \
 transcript alone.";
@@ -48,7 +48,7 @@ transcript alone.";
 const ADVISOR_FILES: &str = "Your working directory is the folder the conversation worked in: \
 read its files (decision records, docs, the code the executor works on) when they help you \
 check the executor's plan against the project's rules. Files outside your working directory \
-cannot be read: do not try, and when something you would check lies outside it, advise from \
+(and the directories named at the end, if any) cannot be read: do not try, and when something you would check lies outside it, advise from \
 the transcript. Only read: never change files or run commands, that is refused. Whatever you \
 could or could not read, always end with your advice.";
 
@@ -71,7 +71,7 @@ const EXPLORE_PREAMBLE: &str = "You are standing in for a read-only subagent of 
 agent (Claude Code). Its system prompt, its tools and its task follow. Do the task yourself: \
 your working directory is the project's checkout, so search and read its files with your own \
 tools (the tool names in the transcript are Claude Code's; use yours). Files outside your \
-working directory cannot be read. Never change files or run commands: that is refused. When you are done, answer with the final report only, in the \
+working directory (and the directories named at the end, if any) cannot be read. Never change files or run commands: that is refused. When you are done, answer with the final report only, in the \
 form the system prompt and the task ask for: it goes back word for word to the agent that \
 started the subagent, which cannot ask you anything. Name files with paths relative to the \
 working directory and line numbers where they help.";

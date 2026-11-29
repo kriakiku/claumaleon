@@ -14,6 +14,7 @@
 //! one is, the task goes the usual way without asking. Limits not known (not read yet, `agy`
 //! failing) do not hold a model back.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
@@ -101,14 +102,15 @@ pub struct AgentAnswer {
 pub trait Agent: Send + Sync {
     /// Runs `prompt` with the task's model and thinking level, signed in as `settings` say.
     /// The model may be a `…-latest` alias for the agent to resolve. With `project`, the
-    /// agent works in that directory and may read (only read) its files; else in an empty
-    /// one. `progress` sees the steps while it works (not necessarily every change, but the
+    /// agent works in that directory and may read (only read) its files and those of
+    /// `read_dirs` (existing, canonical); else in an empty one. `progress` sees the steps while it works (not necessarily every change, but the
     /// last state also when it fails). Errors are for people.
     async fn run(
         &self,
         prompt: &str,
         task: &TaskModel,
         project: Option<&Path>,
+        read_dirs: &[PathBuf],
         settings: &Antigravity,
         progress: Progress,
     ) -> Result<AgentAnswer, String>;
@@ -239,8 +241,9 @@ fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The project directory the agent may read: an existing absolute directory other than `/`
-/// and the home directory itself (a chat started there would open every file of the user).
+/// A directory the agent may read: an existing absolute directory other than `/`, the home
+/// directory and any directory holding it (a chat started there, or a workspace of checkouts
+/// spread over the home directory, would open every file of the user: keys, mail, …).
 fn project_dir(project: &str) -> Option<PathBuf> {
     let path = Path::new(project);
     if !path.is_absolute() || !path.is_dir() {
@@ -248,10 +251,42 @@ fn project_dir(project: &str) -> Option<PathBuf> {
     }
     let path = path.canonicalize().ok()?;
     let home = std::env::var_os("HOME").and_then(|h| Path::new(&h).canonicalize().ok());
-    if path.parent().is_none() || Some(&path) == home.as_ref() {
+    if path.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(&path)) {
         return None;
     }
     Some(path)
+}
+
+/// The directories the agent may read besides `project` ([`Antigravity::extra_read_dirs`]):
+/// those that exist and pass [`project_dir`], canonical, without repeats and without those
+/// inside `project` or inside another of them.
+fn read_dirs(settings: &Antigravity, project: &Path) -> Vec<PathBuf> {
+    let home = std::env::var("HOME").ok();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in settings.extra_read_dirs(home.as_deref()) {
+        let Some(dir) = project_dir(&dir) else {
+            continue;
+        };
+        if dir.starts_with(project) || dirs.iter().any(|d| dir.starts_with(d)) {
+            continue;
+        }
+        dirs.retain(|d| !d.starts_with(&dir));
+        dirs.push(dir);
+    }
+    dirs
+}
+
+/// What the prompt gains when the agent may read more than its working directory.
+fn read_dirs_note(dirs: &[PathBuf]) -> String {
+    let mut note = String::from(
+        "\n\nBesides your working directory you may read (only read) these directories, \
+         for example the files and tool outputs the transcript names there:",
+    );
+    for d in dirs {
+        note.push_str("\n- ");
+        note.push_str(&d.to_string_lossy());
+    }
+    note
 }
 
 fn is_plan(job: &OffloadJob) -> bool {
@@ -488,6 +523,7 @@ impl Offloads {
             approval: auto.then_some(Approval::Auto),
             agent_model: None,
             files: None,
+            read_dirs: Vec::new(),
             tool_calls: 0,
             answer_bytes: 0,
             answer: None,
@@ -612,10 +648,26 @@ impl Offloader for Offloads {
         } else {
             RUN_TIMEOUT
         };
+        let extra = project
+            .as_deref()
+            .map(|p| read_dirs(&settings, p))
+            .unwrap_or_default();
         if let Some(dir) = &project {
             let dir = dir.to_string_lossy().into_owned();
-            self.update(id, |e| e.files = Some(dir));
+            let shown: Vec<String> = extra
+                .iter()
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect();
+            self.update(id, |e| {
+                e.files = Some(dir);
+                e.read_dirs = shown;
+            });
         }
+        let prompt = if extra.is_empty() {
+            Cow::Borrowed(job.prompt.as_str())
+        } else {
+            Cow::Owned(format!("{}{}", job.prompt, read_dirs_note(&extra)))
+        };
         // Kept in memory as they come; written with the outcome.
         let progress: Progress = {
             let this = self.clone();
@@ -627,9 +679,14 @@ impl Offloader for Offloads {
         };
         let run = tokio::time::timeout(
             timeout,
-            self.inner
-                .agent
-                .run(&job.prompt, &task, project.as_deref(), &settings, progress),
+            self.inner.agent.run(
+                &prompt,
+                &task,
+                project.as_deref(),
+                &extra,
+                &settings,
+                progress,
+            ),
         );
         let outcome = match run.await {
             Ok(Ok(mut a)) if !a.text.trim().is_empty() => match &job.format {
@@ -701,6 +758,7 @@ mod tests {
             prompt: &str,
             task: &TaskModel,
             project: Option<&Path>,
+            read_dirs: &[PathBuf],
             _: &Antigravity,
             progress: Progress,
         ) -> Result<AgentAnswer, String> {
@@ -709,6 +767,9 @@ mod tests {
             }]);
             tokio::time::sleep(self.delay).await;
             assert!(prompt.starts_with("Summarize"));
+            for d in read_dirs {
+                assert!(prompt.contains(&format!("\n- {}", d.display())), "named");
+            }
             self.answer.map_err(str::to_owned).map(|t| AgentAnswer {
                 steps: vec![
                     Step::Thought {
@@ -1104,7 +1165,57 @@ mod tests {
                 own.to_str(),
                 "never the home directory: the current checkout then"
             );
+            if let Some(above) = Path::new(&home).parent() {
+                o.offload(advise(Some(above.to_string_lossy().into_owned())))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    o.report().entries[0].files.as_deref(),
+                    own.to_str(),
+                    "nor a directory holding it"
+                );
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn more_directories_are_read_when_files_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        let notes = dir.path().join("notes");
+        let inside = project.join("docs");
+        for d in [&project, &notes, &inside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let config = format!(
+            "compact = true\nauto_approve = true\nproject_files = true\nclaude_dirs = false\nread_dirs = [{:?}, {:?}, {:?}, \"/no/such/dir\"]",
+            text(&notes),
+            text(&inside),
+            format!("{}/", text(&notes)),
+        );
+        let o = offloads(&config, Ok("Summary."));
+        let job = || OffloadJob {
+            project: Some(text(&project)),
+            ..job(TaskKind::Compact)
+        };
+        o.offload(job()).await.unwrap();
+        let e = &o.report().entries[0];
+        assert_eq!(
+            e.read_dirs,
+            [text(&notes.canonicalize().unwrap())],
+            "one each, none inside the project, only existing ones"
+        );
+
+        let o = offloads(
+            "compact = true\nauto_approve = true\nclaude_dirs = false\nread_dirs = [\"/private/tmp\"]",
+            Ok("Summary."),
+        );
+        o.offload(job()).await.unwrap();
+        assert!(
+            o.report().entries[0].read_dirs.is_empty(),
+            "no files, no directories"
+        );
     }
 
     #[tokio::test]

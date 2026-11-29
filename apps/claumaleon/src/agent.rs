@@ -35,9 +35,9 @@ const EXECUTOR_ERROR: &str = "⚠ agent executor error";
 /// Sent once in the same session when the agent ended its turn with no answer after tool
 /// calls that got nothing (a read outside its directory is refused): it often gives up there.
 const ANSWER_NOW: &str = "Some of your tool calls were refused or failed: you can read only \
-files inside your working directory, and you cannot change anything. Do not try those calls \
-again. Answer now, from the transcript and whatever you could read, in the form the task asks \
-for.";
+files inside your working directory and the directories you were given, and you cannot \
+change anything. Do not try those calls again. Answer now, from the transcript and whatever \
+you could read, in the form the task asks for.";
 
 /// The session mode that asks before every edit and command (which the client refuses).
 const SAFE_MODE: &str = "default";
@@ -142,10 +142,12 @@ impl AgyAgent {
     }
 
     /// Starts the agent, initializes it and signs it in with the key when there is one.
-    /// Starts the agent for a task in `project` (else the empty workspace), sandboxed.
+    /// Starts the agent for a task in `project` (else the empty workspace), sandboxed, with
+    /// `read_dirs` added to its workspace (it reads there without asking).
     async fn connect(
         &self,
         project: Option<&Path>,
+        read_dirs: &[PathBuf],
         settings: &Antigravity,
     ) -> Result<(Running, String), String> {
         let workspace = self.workspace()?;
@@ -157,7 +159,11 @@ impl AgyAgent {
             None => workspace,
         };
         let key = self.key(settings).await?;
-        let mut agent = self.start(key.as_deref().map(String::as_str), Some(Path::new(&cwd)))?;
+        let mut agent = self.start(
+            key.as_deref().map(String::as_str),
+            Some(Path::new(&cwd)),
+            read_dirs,
+        )?;
         agent.client.initialize().await.map_err(|e| explain(&e))?;
         if key.is_some() {
             agent
@@ -182,8 +188,13 @@ impl AgyAgent {
     }
 
     /// Starts `agy acp`; for a task (`task_dir`) in that directory and sandboxed, else in the
-    /// workspace.
-    fn start(&self, key: Option<&str>, task_dir: Option<&Path>) -> Result<Running, String> {
+    /// workspace; `read_dirs` join its workspace (`--add-dir`).
+    fn start(
+        &self,
+        key: Option<&str>,
+        task_dir: Option<&Path>,
+        read_dirs: &[PathBuf],
+    ) -> Result<Running, String> {
         let path = find_agy()
             .ok_or("agy not found: install Gemini.app (it bundles the Antigravity CLI)")?;
         let mut command = Command::new(&path);
@@ -197,6 +208,9 @@ impl AgyAgent {
         if task_dir.is_some() {
             // Terminal restrictions on top of the denied permissions.
             command.arg("--sandbox");
+        }
+        for dir in read_dirs {
+            command.arg("--add-dir").arg(dir);
         }
         let mut child = command
             .current_dir(task_dir.unwrap_or(&self.workspace))
@@ -221,10 +235,11 @@ impl AgyAgent {
         prompt: &str,
         task: &TaskModel,
         project: Option<&Path>,
+        read_dirs: &[PathBuf],
         settings: &Antigravity,
         progress: Progress,
     ) -> Result<AgentAnswer, String> {
-        let (mut agent, cwd) = self.connect(project, settings).await?;
+        let (mut agent, cwd) = self.connect(project, read_dirs, settings).await?;
         let c = &mut agent.client;
         let session = c.new_session(&cwd).await.map_err(|e| explain(&e))?;
         let offered = choices(&session, "model");
@@ -320,7 +335,7 @@ impl AgyAgent {
     async fn look(&self, settings: &Antigravity) -> Result<AgentState, String> {
         let cwd = self.workspace()?;
         let key = self.key(settings).await?;
-        let mut agent = self.start(key.as_deref().map(String::as_str), None)?;
+        let mut agent = self.start(key.as_deref().map(String::as_str), None, &[])?;
         let c = &mut agent.client;
         let info = c.initialize().await.map_err(|e| explain(&e))?;
         let mut state = AgentState {
@@ -359,7 +374,7 @@ impl AgyAgent {
 
     async fn google(&self, sign_in: bool) -> Result<(), String> {
         self.workspace()?;
-        let mut agent = self.start(None, None)?;
+        let mut agent = self.start(None, None, &[])?;
         let c = &mut agent.client;
         c.initialize().await.map_err(|e| explain(&e))?;
         if sign_in {
@@ -385,10 +400,12 @@ impl Agent for AgyAgent {
         prompt: &str,
         task: &TaskModel,
         project: Option<&Path>,
+        read_dirs: &[PathBuf],
         settings: &Antigravity,
         progress: Progress,
     ) -> Result<AgentAnswer, String> {
-        self.answer(prompt, task, project, settings, progress).await
+        self.answer(prompt, task, project, read_dirs, settings, progress)
+            .await
     }
 
     async fn sign_in(&self) -> Result<(), String> {

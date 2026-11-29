@@ -289,6 +289,10 @@ pub struct OffloadEntry {
     /// The project directory the agent could read, when project files were allowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<String>,
+    /// The other directories it could read (`/tmp`, Claude Code's folders, the user's
+    /// picks), when it read files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_dirs: Vec<String>,
     /// How many tool calls (file reads, searches) the agent made.
     #[serde(default)]
     pub tool_calls: u32,
@@ -805,6 +809,7 @@ mod tests {
                     approval: Some(Approval::Auto),
                     agent_model: Some("gemini-4-neon".into()),
                     files: Some("/Users/me/proj".into()),
+                    read_dirs: vec!["/private/tmp".into()],
                     tool_calls: 2,
                     answer_bytes: 3,
                     answer: Some("ok.".into()),
