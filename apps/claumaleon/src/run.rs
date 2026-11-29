@@ -63,7 +63,8 @@ pub async fn run(paths: &Paths, listen: SocketAddr) -> Result<()> {
     fs::set_permissions(&paths.dir, fs::Permissions::from_mode(0o700))?;
     let owner_uid = fs::metadata(&paths.dir)?.uid();
 
-    let secrets: Arc<dyn SecretStore> = Arc::new(KeychainStore::default());
+    let secrets: Arc<dyn SecretStore> =
+        Arc::new(KeychainStore::new(paths.keychain_service.clone()));
     let ca = load_or_create_ca(paths, secrets.as_ref()).await?;
     let config = load_config(&paths.config).context("reading the configuration")?;
     let routing = Arc::new(Routing::new(config));
