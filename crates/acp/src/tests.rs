@@ -119,7 +119,18 @@ async fn run(permission_kind: &'static str) -> (Answer, Session, AgentInfo, Vec<
             message: "unknown value".into()
         })
     );
-    let answer = c.prompt(&session.id, "Summarize.").await.unwrap();
+    let mut shown = 0;
+    let mut last = Vec::new();
+    let mut observe = |steps: &[Step]| {
+        shown += 1;
+        last = steps.to_vec();
+    };
+    let answer = c
+        .prompt_observed(&session.id, "Summarize.", Some(&mut observe))
+        .await
+        .unwrap();
+    assert!(shown >= 4, "{shown}");
+    assert_eq!(last, answer.steps);
     c.close(&session.id).await.unwrap();
     drop(c);
     (answer, session, info, fake.await.unwrap())
@@ -272,4 +283,72 @@ proptest! {
     fn decode_never_panics(line in proptest::collection::vec(any::<u8>(), 0..512)) {
         let _ = decode(&line);
     }
+}
+
+#[test]
+fn the_turn_is_traced() {
+    let mut a = Answer::default();
+    let up = |u: Value| json!({"update": u});
+    for u in [
+        json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Look "}}),
+        json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "at main."}}),
+        json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "kind": "read", "title": "File main.rs",
+               "status": "in_progress", "locations": [{"path": "/p/main.rs"}], "rawOutput": "secret"}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"}),
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "It prints "}}),
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi."}}),
+    ] {
+        collect(&mut a, &up(u)).unwrap();
+    }
+    a.trace_denied(&json!({"toolCall": {"toolCallId": "c2", "kind": "execute", "title": "ls", "status": "pending"}}));
+    assert_eq!(
+        a.steps,
+        vec![
+            Step::Thought {
+                text: "Look at main.".into()
+            },
+            Step::Tool {
+                id: "c1".into(),
+                title: "File main.rs".into(),
+                kind: "read".into(),
+                status: "completed".into(),
+                paths: vec!["/p/main.rs".into()],
+                denied: false,
+            },
+            Step::Message {
+                text: "It prints hi.".into()
+            },
+            Step::Tool {
+                id: "c2".into(),
+                title: "ls".into(),
+                kind: "execute".into(),
+                status: "pending".into(),
+                paths: vec![],
+                denied: true,
+            },
+        ]
+    );
+    let wire = serde_json::to_string(&a.steps[1]).unwrap();
+    assert!(!wire.contains("secret"));
+    assert!(wire.contains("\"type\":\"tool\""));
+}
+
+#[test]
+fn the_trace_is_bounded() {
+    let mut a = Answer::default();
+    let big = "x".repeat(MAX_TRACE_TEXT - 3);
+    a.trace_text(true, &big);
+    a.trace_text(false, "abcdef");
+    assert_eq!(a.steps.last(), Some(&Step::Cut));
+    assert_eq!(a.trace_text, MAX_TRACE_TEXT);
+    a.trace_text(true, "more");
+    a.trace_tool(&json!({"toolCallId": "z", "title": "t"}));
+    assert_eq!(a.steps.len(), 3);
+
+    let mut b = Answer::default();
+    for i in 0..MAX_STEPS * 2 {
+        b.trace_tool(&json!({"toolCallId": i.to_string(), "title": "t"}));
+    }
+    assert_eq!(b.steps.len(), MAX_STEPS);
+    assert_eq!(b.steps.last(), Some(&Step::Cut));
 }

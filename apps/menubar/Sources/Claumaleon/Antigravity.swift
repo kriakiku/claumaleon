@@ -122,9 +122,11 @@ struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
     let waitedMs: Int64
     let durationMs: Int64
     let error: String?
+    /// How the agent went about it (latest entries only; live while it runs).
+    let steps: [AgentStep]
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, session, project, model, state, approval, answer, tokens, error, files
+        case id, kind, session, project, model, state, approval, answer, tokens, error, files, steps
         case toolCalls = "tool_calls"
         case atMs = "at_ms"
         case promptBytes = "prompt_bytes"
@@ -156,10 +158,37 @@ struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
         waitedMs = try c.decodeIfPresent(Int64.self, forKey: .waitedMs) ?? 0
         durationMs = try c.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0
         error = try c.decodeIfPresent(String.self, forKey: .error)
+        steps = try c.decodeIfPresent([AgentStep].self, forKey: .steps) ?? []
     }
 
     var pending: Bool { state == "pending" }
     var date: Date { Date(timeIntervalSince1970: Double(atMs) / 1000) }
+}
+
+/// One step of the agent's turn: a thought, text it wrote, a tool call, or the mark where the
+/// kept trace ends.
+struct AgentStep: Decodable, Hashable, Sendable {
+    /// `thought`, `message`, `tool` or `cut`.
+    let type: String
+    let text: String?
+    let title: String?
+    let kind: String?
+    let status: String?
+    let paths: [String]
+    let denied: Bool
+
+    enum CodingKeys: String, CodingKey { case type, text, title, kind, status, paths, denied }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        type = try c.decode(String.self, forKey: .type)
+        text = try c.decodeIfPresent(String.self, forKey: .text)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        paths = try c.decodeIfPresent([String].self, forKey: .paths) ?? []
+        denied = try c.decodeIfPresent(Bool.self, forKey: .denied) ?? false
+    }
 }
 
 struct AgentChoice: Decodable, Hashable, Sendable {
@@ -503,6 +532,13 @@ struct OffloadDetail: View {
                     if let e = entry.error { row("Error", e) }
                 }
                 if entry.pending { DecisionButtons(id: entry.id) }
+                if !entry.steps.isEmpty {
+                    HStack {
+                        Text("Steps").font(.headline)
+                        if entry.state == "running" { ProgressView().controlSize(.mini) }
+                    }
+                    StepList(steps: entry.steps, project: entry.files)
+                }
                 if let answer = entry.answer {
                     Text("Answer (\(Fmt.bytes(entry.answerBytes)))").font(.headline)
                     Text(answer).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
@@ -524,6 +560,76 @@ struct OffloadDetail: View {
             Text(value).textSelection(.enabled)
         }
         .font(.caption)
+    }
+}
+
+/// The agent's turn step by step: thoughts folded, tool calls one line each, text in full.
+struct StepList: View {
+    let steps: [AgentStep]
+    /// The project directory, cut from the front of paths.
+    let project: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                switch step.type {
+                case "thought":
+                    DisclosureGroup {
+                        Text(step.text ?? "").font(.caption).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } label: {
+                        Label(firstLine(step.text), systemImage: "brain")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                case "tool":
+                    tool(step)
+                case "message":
+                    Label {
+                        Text(step.text ?? "").font(.caption).textSelection(.enabled)
+                    } icon: {
+                        Image(systemName: "text.bubble")
+                    }
+                default:
+                    Text("Later steps were not kept").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func firstLine(_ text: String?) -> String {
+        let t = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(t.prefix(while: { $0 != "\n" }))
+    }
+
+    private func relative(_ path: String) -> String {
+        guard let project, path.hasPrefix(project + "/") else { return path }
+        return String(path.dropFirst(project.count + 1))
+    }
+
+    private func tool(_ step: AgentStep) -> some View {
+        let icon = switch step.kind {
+        case "read": "doc.text"
+        case "search": "magnifyingglass"
+        case "execute": "terminal"
+        case "edit", "delete", "move": "pencil"
+        case "fetch": "globe"
+        default: "wrench"
+        }
+        let failed = step.denied || step.status == "failed"
+        let detail = step.denied ? "refused" : (step.status ?? "")
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
+                Image(systemName: icon).foregroundStyle(failed ? Color.orange : Color.accentColor)
+                Text(step.title ?? step.kind ?? "tool").font(.system(.caption, design: .monospaced))
+                    .lineLimit(2).textSelection(.enabled)
+                Spacer()
+                Text(detail).font(.caption2).foregroundStyle(failed ? .orange : .secondary)
+            }
+            ForEach(step.paths, id: \.self) { p in
+                Text(relative(p)).font(.caption2).foregroundStyle(.secondary).padding(.leading, 22)
+            }
+        }
     }
 }
 

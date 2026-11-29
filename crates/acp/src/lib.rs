@@ -10,6 +10,7 @@
 //! those that changed something, so the caller can refuse such an answer. Lines and the
 //! collected answer are bounded.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -21,6 +22,62 @@ pub const MAX_LINE: usize = 8 * 1024 * 1024;
 
 /// The longest answer collected, in bytes.
 pub const MAX_ANSWER: usize = 1024 * 1024;
+
+/// The most steps a turn's trace keeps.
+pub const MAX_STEPS: usize = 300;
+
+/// The most thought and message text a turn's trace keeps, in bytes.
+pub const MAX_TRACE_TEXT: usize = 32 * 1024;
+
+/// The longest tool title or path kept, in bytes.
+pub const MAX_STEP_LABEL: usize = 512;
+
+/// The most paths kept per tool call.
+pub const MAX_STEP_PATHS: usize = 8;
+
+/// One step of the agent's turn, as it showed it: what it thought, what it wrote and which
+/// tools it called. Tool output (file contents) is not kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Step {
+    /// Thinking it showed (consecutive chunks joined).
+    Thought {
+        /// The text.
+        text: String,
+    },
+    /// Text it wrote (consecutive chunks joined).
+    Message {
+        /// The text.
+        text: String,
+    },
+    /// A tool call.
+    Tool {
+        /// The agent's id for it.
+        id: String,
+        /// What it does, for people (`File main.rs`, `ls -la`).
+        title: String,
+        /// Its kind (`read`, `search`, `execute`, …).
+        kind: String,
+        /// Its last status (`pending`, `in_progress`, `completed`, `failed`).
+        status: String,
+        /// The files it named.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
+        /// The client refused the agent's permission request for it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        denied: bool,
+    },
+    /// The trace reached [`MAX_STEPS`] or [`MAX_TRACE_TEXT`]; later steps are not kept.
+    Cut,
+}
+
+fn label(s: &str) -> String {
+    let mut end = s.len().min(MAX_STEP_LABEL);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
 
 /// The JSON-RPC error code ACP agents answer with when they need a sign-in first.
 pub const AUTH_REQUIRED: i64 = -32000;
@@ -215,6 +272,132 @@ pub struct Answer {
     /// Where in `text` the last tool call started: what the agent wrote before it is
     /// narration ("let me read …"), not the answer.
     pub after_tools: usize,
+    /// The turn step by step, bounded ([`MAX_STEPS`], [`MAX_TRACE_TEXT`]).
+    pub steps: Vec<Step>,
+    trace_text: usize,
+}
+
+impl Answer {
+    fn cut(&self) -> bool {
+        matches!(self.steps.last(), Some(Step::Cut))
+    }
+
+    /// Appends thought or message text, joined to the previous step of the same sort.
+    fn trace_text(&mut self, thought: bool, text: &str) {
+        if self.cut() || text.is_empty() {
+            return;
+        }
+        let room = MAX_TRACE_TEXT.saturating_sub(self.trace_text);
+        let mut end = text.len().min(room);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let part = &text[..end];
+        self.trace_text += part.len();
+        if !part.is_empty() {
+            let full = self.steps.len() + 1 >= MAX_STEPS;
+            match self.steps.last_mut() {
+                Some(Step::Thought { text }) if thought => text.push_str(part),
+                Some(Step::Message { text }) if !thought => text.push_str(part),
+                _ if full => self.steps.push(Step::Cut),
+                _ => {
+                    let text = part.to_owned();
+                    self.steps.push(if thought {
+                        Step::Thought { text }
+                    } else {
+                        Step::Message { text }
+                    });
+                }
+            }
+        }
+        if end < text.len() && !self.cut() {
+            self.steps.push(Step::Cut);
+        }
+    }
+
+    /// Adds or updates the tool call `update` describes.
+    fn trace_tool(&mut self, update: &Value) {
+        let s = |k: &str| update.get(k).and_then(Value::as_str);
+        let id = s("toolCallId").unwrap_or("");
+        let found = self.steps.iter_mut().rev().find_map(|step| match step {
+            Step::Tool { id: i, .. } if !id.is_empty() && i == id => Some(step),
+            _ => None,
+        });
+        let paths = || -> Vec<String> {
+            update
+                .get("locations")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.get("path").and_then(Value::as_str))
+                .take(MAX_STEP_PATHS)
+                .map(label)
+                .collect()
+        };
+        if let Some(Step::Tool {
+            title,
+            kind,
+            status,
+            paths: p,
+            ..
+        }) = found
+        {
+            if let Some(t) = s("title") {
+                *title = label(t);
+            }
+            if let Some(k) = s("kind") {
+                *kind = label(k);
+            }
+            if let Some(st) = s("status") {
+                *status = label(st);
+            }
+            let more = paths();
+            if !more.is_empty() {
+                *p = more;
+            }
+            return;
+        }
+        if self.cut() {
+            return;
+        }
+        if self.steps.len() + 1 >= MAX_STEPS {
+            self.steps.push(Step::Cut);
+            return;
+        }
+        self.steps.push(Step::Tool {
+            id: label(id),
+            title: label(s("title").unwrap_or("")),
+            kind: label(s("kind").unwrap_or("")),
+            status: label(s("status").unwrap_or("")),
+            paths: paths(),
+            denied: false,
+        });
+    }
+
+    fn trace_denied(&mut self, params: &Value) {
+        let Some(call) = params.get("toolCall") else {
+            return;
+        };
+        self.trace_tool(call);
+        let id = call.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+        if let Some(Step::Tool { denied, .. }) = self
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| matches!(s, Step::Tool { id: i, .. } if i == id))
+        {
+            *denied = true;
+        }
+    }
+}
+
+/// Sees the trace while the turn goes on.
+pub type Observer<'a> = &'a mut (dyn FnMut(&[Step]) + Send);
+
+/// What a call collects: the answer, and who follows its trace.
+struct Turn<'a, 'b> {
+    answer: &'a mut Answer,
+    observe: Option<Observer<'b>>,
 }
 
 /// Tool call kinds that change files or run commands.
@@ -260,7 +443,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
                     "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
                     "clientInfo": {"name": "claumaleon", "version": env!("CARGO_PKG_VERSION")},
                 }),
-                &mut None,
+                None,
             )
             .await?;
         let info = r.get("agentInfo");
@@ -279,24 +462,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
     /// Signs in with `method` (see [`auth`]). A browser sign-in answers only once the user
     /// finished it in the browser, so callers bound it with a timeout.
     pub async fn authenticate(&mut self, method: &str) -> Result<(), AcpError> {
-        self.call("authenticate", json!({"methodId": method}), &mut None)
+        self.call("authenticate", json!({"methodId": method}), None)
             .await
             .map(drop)
     }
 
     /// Signs out, forgetting the stored credentials (shared with the agent's other apps).
     pub async fn logout(&mut self) -> Result<(), AcpError> {
-        self.call("logout", json!({}), &mut None).await.map(drop)
+        self.call("logout", json!({}), None).await.map(drop)
     }
 
     /// Opens a session working in `cwd` (an absolute path), without MCP servers.
     pub async fn new_session(&mut self, cwd: &str) -> Result<Session, AcpError> {
         let r = self
-            .call(
-                "session/new",
-                json!({"cwd": cwd, "mcpServers": []}),
-                &mut None,
-            )
+            .call("session/new", json!({"cwd": cwd, "mcpServers": []}), None)
             .await?;
         let id = r
             .get("sessionId")
@@ -324,7 +503,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
         self.call(
             "session/set_config_option",
             json!({"sessionId": session, "configId": option, "value": value}),
-            &mut None,
+            None,
         )
         .await
         .map(drop)
@@ -332,15 +511,28 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
 
     /// Sends `text` as one prompt and waits for the end of the turn.
     pub async fn prompt(&mut self, session: &str, text: &str) -> Result<Answer, AcpError> {
-        let mut answer = Some(Answer::default());
+        self.prompt_observed(session, text, None).await
+    }
+
+    /// [`Client::prompt`], showing `observe` the trace ([`Answer::steps`]) after every
+    /// change.
+    pub async fn prompt_observed(
+        &mut self,
+        session: &str,
+        text: &str,
+        observe: Option<Observer<'_>>,
+    ) -> Result<Answer, AcpError> {
+        let mut answer = Answer::default();
         let r = self
             .call(
                 "session/prompt",
                 json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
-                &mut answer,
+                Some(Turn {
+                    answer: &mut answer,
+                    observe,
+                }),
             )
             .await?;
-        let mut answer = answer.unwrap_or_default();
         answer.stop_reason = r
             .get("stopReason")
             .and_then(Value::as_str)
@@ -358,7 +550,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
 
     /// Closes `session`.
     pub async fn close(&mut self, session: &str) -> Result<(), AcpError> {
-        self.call("session/close", json!({"sessionId": session}), &mut None)
+        self.call("session/close", json!({"sessionId": session}), None)
             .await
             .map(drop)
     }
@@ -397,13 +589,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
         }
     }
 
-    /// Sends a request and serves the agent until its answer arrives. Message chunks go to
-    /// `answer` when it is `Some`.
+    /// Sends a request and serves the agent until its answer arrives. Session updates go to
+    /// `turn` when it is `Some`.
     async fn call(
         &mut self,
         method: &str,
         params: Value,
-        answer: &mut Option<Answer>,
+        mut turn: Option<Turn<'_, '_>>,
     ) -> Result<Value, AcpError> {
         self.next_id += 1;
         let id = self.next_id;
@@ -417,15 +609,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
                 Incoming::Response { .. } => {}
                 Incoming::Notification { method, params } => {
                     if method == "session/update"
-                        && let Some(a) = answer.as_mut()
+                        && let Some(t) = turn.as_mut()
                     {
-                        collect(a, &params)?;
+                        let before = (t.answer.steps.len(), t.answer.trace_text);
+                        collect(t.answer, &params)?;
+                        let changed = before != (t.answer.steps.len(), t.answer.trace_text)
+                            || is_tool_update(&params);
+                        if changed && let Some(o) = t.observe.as_mut() {
+                            o(&t.answer.steps);
+                        }
                     }
                 }
                 Incoming::Request { id, method, params } => {
                     let reply = if method == "session/request_permission" {
-                        if let Some(a) = answer.as_mut() {
-                            a.denied += 1;
+                        if let Some(t) = turn.as_mut() {
+                            t.answer.denied += 1;
+                            t.answer.trace_denied(&params);
+                            if let Some(o) = t.observe.as_mut() {
+                                o(&t.answer.steps);
+                            }
                         }
                         json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": deny(&params)}})
                     } else {
@@ -459,6 +661,13 @@ fn deny(params: &Value) -> Value {
     }
 }
 
+fn is_tool_update(params: &Value) -> bool {
+    params
+        .pointer("/update/sessionUpdate")
+        .and_then(Value::as_str)
+        == Some("tool_call_update")
+}
+
 fn collect(answer: &mut Answer, params: &Value) -> Result<(), AcpError> {
     let Some(update) = params.get("update") else {
         return Ok(());
@@ -467,7 +676,14 @@ fn collect(answer: &mut Answer, params: &Value) -> Result<(), AcpError> {
     let changing = CHANGING_KINDS.contains(&kind);
     match update.get("sessionUpdate").and_then(Value::as_str) {
         Some("agent_message_chunk") => {}
+        Some("agent_thought_chunk") => {
+            if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
+                answer.trace_text(true, text);
+            }
+            return Ok(());
+        }
         Some(t @ ("tool_call" | "tool_call_update")) => {
+            answer.trace_tool(update);
             if t == "tool_call" {
                 answer.tool_calls += 1;
                 answer.after_tools = answer.text.len();
@@ -491,6 +707,7 @@ fn collect(answer: &mut Answer, params: &Value) -> Result<(), AcpError> {
         return Err(AcpError::TooLarge);
     }
     answer.text.push_str(text);
+    answer.trace_text(false, text);
     Ok(())
 }
 

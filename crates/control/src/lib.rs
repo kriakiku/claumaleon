@@ -32,6 +32,7 @@
 
 use std::fmt;
 
+pub use claumaleon_acp::Step;
 use claumaleon_route::{Antigravity, Provider, ProviderId, Route, Target};
 use claumaleon_usage::{Report, TaskKind, Tokens};
 use serde::{Deserialize, Serialize};
@@ -233,7 +234,7 @@ pub struct OffloadEntry {
     pub id: u64,
     /// When it arrived, milliseconds since the Unix epoch.
     pub at_ms: u64,
-    /// [`TaskKind::Compact`] or [`TaskKind::Advisor`].
+    /// [`TaskKind::Compact`], [`TaskKind::Advisor`] or [`TaskKind::Subagent`].
     pub kind: TaskKind,
     /// Claude Code's session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,6 +281,10 @@ pub struct OffloadEntry {
     /// Why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// How the agent went about it: thoughts, tool calls, text (kept for the latest
+    /// entries only; while it runs, as far as it got).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Step>,
 }
 
 /// A value an agent option can take.
@@ -710,6 +715,20 @@ mod tests {
                     waited_ms: 0,
                     duration_ms: 5,
                     error: None,
+                    steps: vec![
+                        Step::Thought {
+                            text: "Look.".into(),
+                        },
+                        Step::Tool {
+                            id: "c1".into(),
+                            title: "File a.rs".into(),
+                            kind: "read".into(),
+                            status: "completed".into(),
+                            paths: vec!["/Users/me/proj/a.rs".into()],
+                            denied: false,
+                        },
+                        Step::Cut,
+                    ],
                 }],
                 agent: Some(AgentState::default()),
             })),

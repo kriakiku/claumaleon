@@ -336,7 +336,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "claumaleon"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -358,9 +358,10 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-acp"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "proptest",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",
@@ -368,8 +369,9 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-control"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
+ "claumaleon-acp",
  "claumaleon-route",
  "claumaleon-usage",
  "proptest",
@@ -381,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-daemon"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "claumaleon-control",
@@ -399,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-proxy"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "bytes",
@@ -419,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-route"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "http",
  "proptest",
@@ -431,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-secrets"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "proptest",
@@ -441,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-secrets-keychain"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "claumaleon-secrets",
@@ -452,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-secrets-memory"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "claumaleon-secrets",
@@ -461,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-usage"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "claumaleon-route",
  "http",

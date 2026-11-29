@@ -4,7 +4,7 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use anyhow::{Context, Result, bail};
 use claumaleon_control::{
-    AntigravityReport, ApiKey, MAX_RESPONSE_FRAME, OffloadState, Request, Response, Status,
+    AntigravityReport, ApiKey, MAX_RESPONSE_FRAME, OffloadState, Request, Response, Status, Step,
     decode_response, encode_request,
 };
 use claumaleon_route::{ModelPattern, Provider, ProviderId, Route, Target};
@@ -515,17 +515,48 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 "--- prompt ({} bytes) ---\n{}",
                 e.prompt_bytes, e.prompt_preview
             );
+            if !e.steps.is_empty() {
+                println!("--- steps ---");
+                print_steps(&e.steps);
+            }
             println!(
                 "--- answer ({} bytes) ---\n{}",
                 e.answer_bytes,
                 e.answer.as_deref().unwrap_or("(none)")
             );
+            if let Some(error) = &e.error {
+                println!("--- error ---\n{error}");
+            }
             return Ok(());
         }
     };
     let status = call(paths, &Request::Status).await?;
     print_antigravity(&status, &report, args.all);
     Ok(())
+}
+
+fn print_steps(steps: &[Step]) {
+    for s in steps {
+        match s {
+            Step::Thought { text } => println!("[thinks] {}", text.trim()),
+            Step::Message { text } => println!("[writes] {}", text.trim()),
+            Step::Tool {
+                title,
+                kind,
+                status,
+                paths,
+                denied,
+                ..
+            } => {
+                let refused = if *denied { ", refused" } else { "" };
+                println!("[{kind}] {title} ({status}{refused})");
+                for p in paths {
+                    println!("         {p}");
+                }
+            }
+            Step::Cut => println!("[… later steps not kept]"),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -3,18 +3,21 @@
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use std::sync::Arc;
 
-use claumaleon_acp::{AUTH_REQUIRED, AcpError, Client, Session, auth};
+use claumaleon_acp::{AUTH_REQUIRED, AcpError, Client, Session, Step, auth};
 use claumaleon_control::{AgentChoice, AgentState};
-use claumaleon_daemon::{Agent, AgentAnswer, gemini_key_name};
+use claumaleon_daemon::{Agent, AgentAnswer, Progress, gemini_key_name};
 use claumaleon_route::{Antigravity, TaskModel, models};
 use claumaleon_secrets::SecretStore;
 use claumaleon_usage::Tokens;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use zeroize::Zeroizing;
+
+/// How often the steps of a running task are passed on at most.
+const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 
 /// How long a probe may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -212,6 +215,7 @@ impl AgyAgent {
         task: &TaskModel,
         project: Option<&Path>,
         settings: &Antigravity,
+        progress: Progress,
     ) -> Result<AgentAnswer, String> {
         let (mut agent, cwd) = self.connect(project, settings).await?;
         let c = &mut agent.client;
@@ -232,10 +236,20 @@ impl AgyAgent {
                 .await
                 .map_err(|e| format!("mode {SAFE_MODE}: {}", explain(&e)))?;
         }
+        // The app follows the queue every 2 s; passing on every chunk would only cost copies.
+        let mut shown: Option<Instant> = None;
+        let show = progress.clone();
+        let mut observe = move |steps: &[Step]| {
+            if shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
+                shown = Some(Instant::now());
+                show(steps.to_vec());
+            }
+        };
         let answer = c
-            .prompt(&session.id, prompt)
+            .prompt_observed(&session.id, prompt, Some(&mut observe))
             .await
             .map_err(|e| explain(&e))?;
+        progress(answer.steps.clone());
         let _ = c.close(&session.id).await;
         let model = format!("{model}-{level}");
         if answer.changed > 0 {
@@ -263,6 +277,7 @@ impl AgyAgent {
             text: text.to_owned(),
             model,
             tool_calls: answer.tool_calls,
+            steps: answer.steps.clone(),
             tokens: Tokens {
                 input: answer.usage.input,
                 output: answer.usage.output + answer.usage.thought,
@@ -334,8 +349,9 @@ impl Agent for AgyAgent {
         task: &TaskModel,
         project: Option<&Path>,
         settings: &Antigravity,
+        progress: Progress,
     ) -> Result<AgentAnswer, String> {
-        self.answer(prompt, task, project, settings).await
+        self.answer(prompt, task, project, settings, progress).await
     }
 
     async fn sign_in(&self) -> Result<(), String> {

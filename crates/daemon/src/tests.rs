@@ -19,6 +19,7 @@ impl Agent for NoAgent {
         _task: &claumaleon_route::TaskModel,
         _project: Option<&std::path::Path>,
         _settings: &claumaleon_route::Antigravity,
+        _progress: Progress,
     ) -> Result<AgentAnswer, String> {
         Err("agy not found".into())
     }

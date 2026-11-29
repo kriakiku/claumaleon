@@ -34,8 +34,9 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "claumaleon-acp"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",
@@ -43,8 +44,9 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-control"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
+ "claumaleon-acp",
  "claumaleon-route",
  "claumaleon-usage",
  "serde",
@@ -68,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-route"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "http",
  "serde",
@@ -79,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "claumaleon-usage"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "claumaleon-route",
  "http",

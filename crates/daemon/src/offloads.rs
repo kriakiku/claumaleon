@@ -5,7 +5,8 @@
 //! the app; then the [`Agent`] runs it (at most [`MAX_RUNNING`] at once, each within
 //! [`RUN_TIMEOUT`]). Refused, expired and failed tasks give `None`, so the proxy sends the
 //! request the usual way. The history keeps the latest [`MAX_ENTRIES`] entries with a preview
-//! of the prompt and the answer, in a file private to the user.
+//! of the prompt and the answer, and for the latest [`MAX_TRACED`] how the agent went about
+//! it ([`Step`]s, followed while it runs), in a file private to the user.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -15,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use claumaleon_control::{AgentState, AntigravityReport, Approval, OffloadEntry, OffloadState};
+use claumaleon_control::{
+    AgentState, AntigravityReport, Approval, OffloadEntry, OffloadState, Step,
+};
 use claumaleon_proxy::{OffloadAnswer, OffloadJob, Offloader, Routing};
 use claumaleon_route::{Antigravity, TaskModel};
 use claumaleon_secrets::SecretName;
@@ -38,6 +41,12 @@ pub const MAX_RUNNING: usize = 2;
 
 /// Entries kept in the history.
 pub const MAX_ENTRIES: usize = 100;
+
+/// The latest entries that keep the agent's steps; older ones drop them.
+pub const MAX_TRACED: usize = 20;
+
+/// Shows the agent's steps so far while it works.
+pub type Progress = Arc<dyn Fn(Vec<Step>) + Send + Sync>;
 
 /// Bytes of the prompt's beginning kept for the history.
 const PROMPT_HEAD: usize = 1536;
@@ -67,6 +76,8 @@ pub struct AgentAnswer {
     pub tokens: Tokens,
     /// How many tool calls (file reads, searches) it made.
     pub tool_calls: u32,
+    /// How it went about it.
+    pub steps: Vec<Step>,
 }
 
 /// Runs the agent (`agy acp` in claumaleon; a fake in tests).
@@ -75,13 +86,15 @@ pub trait Agent: Send + Sync {
     /// Runs `prompt` with the task's model and thinking level, signed in as `settings` say.
     /// The model may be a `…-latest` alias for the agent to resolve. With `project`, the
     /// agent works in that directory and may read (only read) its files; else in an empty
-    /// one. Errors are for people.
+    /// one. `progress` sees the steps while it works (not necessarily every change, but the
+    /// last state also when it fails). Errors are for people.
     async fn run(
         &self,
         prompt: &str,
         task: &TaskModel,
         project: Option<&Path>,
         settings: &Antigravity,
+        progress: Progress,
     ) -> Result<AgentAnswer, String>;
     /// Starts the agent once, signed in as `settings` say, to see what it offers.
     async fn probe(&self, settings: &Antigravity) -> AgentState;
@@ -192,6 +205,9 @@ impl Offloads {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         entries.truncate(MAX_ENTRIES);
+        for e in entries.iter_mut().skip(MAX_TRACED) {
+            e.steps.clear();
+        }
         for e in &mut entries {
             if matches!(e.state, OffloadState::Pending | OffloadState::Running) {
                 e.state = OffloadState::Failed;
@@ -385,9 +401,13 @@ impl Offloads {
             waited_ms: 0,
             duration_ms: 0,
             error: None,
+            steps: Vec::new(),
         };
         s.entries.push_front(entry);
         s.entries.truncate(MAX_ENTRIES);
+        for e in s.entries.iter_mut().skip(MAX_TRACED) {
+            e.steps.clear();
+        }
         let rx = (!auto).then(|| {
             let (tx, rx) = oneshot::channel();
             s.waiters.insert(id, tx);
@@ -458,11 +478,20 @@ impl Offloader for Offloads {
             let dir = dir.to_string_lossy().into_owned();
             self.update(id, |e| e.files = Some(dir));
         }
+        // Kept in memory as they come; written with the outcome.
+        let progress: Progress = {
+            let this = self.clone();
+            Arc::new(move |steps| {
+                if let Some(e) = this.lock().entries.iter_mut().find(|e| e.id == id) {
+                    e.steps = steps;
+                }
+            })
+        };
         let run = tokio::time::timeout(
             timeout,
             self.inner
                 .agent
-                .run(&job.prompt, &task, project.as_deref(), &settings),
+                .run(&job.prompt, &task, project.as_deref(), &settings, progress),
         );
         let outcome = match run.await {
             Ok(Ok(a)) if !a.text.trim().is_empty() => Ok(a),
@@ -481,6 +510,9 @@ impl Offloader for Offloads {
                     e.answer = Some(cut(&answer.text, ANSWER_KEPT).to_owned());
                     e.tokens = answer.tokens;
                     e.tool_calls = answer.tool_calls;
+                    if !answer.steps.is_empty() {
+                        e.steps = answer.steps.clone();
+                    }
                 });
                 Some(OffloadAnswer {
                     text: answer.text,
@@ -519,10 +551,20 @@ mod tests {
             task: &TaskModel,
             project: Option<&Path>,
             _: &Antigravity,
+            progress: Progress,
         ) -> Result<AgentAnswer, String> {
+            progress(vec![Step::Thought {
+                text: "Reading.".into(),
+            }]);
             tokio::time::sleep(self.delay).await;
             assert!(prompt.starts_with("Summarize"));
             self.answer.map_err(str::to_owned).map(|t| AgentAnswer {
+                steps: vec![
+                    Step::Thought {
+                        text: "Reading.".into(),
+                    },
+                    Step::Message { text: t.into() },
+                ],
                 text: t.to_owned(),
                 model: format!("{}-{}", task.model, task.thought_level),
                 tool_calls: u32::from(project.is_some()),
@@ -589,6 +631,7 @@ mod tests {
         assert_eq!(e.state, OffloadState::Done);
         assert_eq!(e.approval, Some(Approval::Auto));
         assert_eq!(e.answer.as_deref(), Some("Summary."));
+        assert_eq!(e.steps.len(), 2);
         assert_eq!(e.agent_model.as_deref(), Some("gemini-neon-latest-low"));
         assert_eq!(e.prompt_bytes, 20_009);
         assert!(e.prompt_preview.len() < 7000 && e.prompt_preview.contains("bytes …]"));
@@ -721,8 +764,26 @@ mod tests {
         let e = &o.report().entries[0];
         assert_eq!(e.state, OffloadState::Failed);
         assert_eq!(e.error.as_deref(), Some("not signed in"));
+        // What the agent showed before failing stays.
+        assert_eq!(
+            e.steps,
+            vec![Step::Thought {
+                text: "Reading.".into()
+            }]
+        );
         let empty = offloads("compact = true\nauto_approve = true", Ok("  "));
         assert!(empty.offload(job(TaskKind::Compact)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_the_latest_entries_keep_their_steps() {
+        let o = offloads("compact = true\nauto_approve = true", Ok("Summary."));
+        for _ in 0..MAX_TRACED + 2 {
+            o.offload(job(TaskKind::Compact)).await.unwrap();
+        }
+        let entries = o.report().entries;
+        assert!(entries[..MAX_TRACED].iter().all(|e| !e.steps.is_empty()));
+        assert!(entries[MAX_TRACED..].iter().all(|e| e.steps.is_empty()));
     }
 
     #[tokio::test]

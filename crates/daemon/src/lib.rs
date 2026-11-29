@@ -31,8 +31,8 @@ use tokio::sync::{Mutex, Semaphore, mpsc};
 pub use claude::{ClaudeError, ClaudeTarget, MAX_SETTINGS_BYTES};
 pub use limits::{FIRST_READ_WAIT, LIMITS_FRESH, LIMITS_RETRY, LimitReader, Quotas};
 pub use offloads::{
-    APPROVAL_TIMEOUT, Agent, AgentAnswer, MAX_ENTRIES, MAX_RUNNING, Offloads, RUN_TIMEOUT,
-    SIGN_IN_TIMEOUT, gemini_key_name,
+    APPROVAL_TIMEOUT, Agent, AgentAnswer, MAX_ENTRIES, MAX_RUNNING, MAX_TRACED, Offloads, Progress,
+    RUN_TIMEOUT, SIGN_IN_TIMEOUT, gemini_key_name,
 };
 pub use store::{StoreError, load_config, save_config};
 pub use usage::{MAX_RECORDS, RETENTION_MS, UsageLog};
