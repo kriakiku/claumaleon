@@ -26,6 +26,7 @@ menu bar app / CLI ──JSON lines──▶ control.sock ──▶ daemon ─�
 | --- | --- | --- |
 | `claumaleon-route` | library | `Config` (providers, default target, routes) and the pure rewrite of a request. No I/O. |
 | `claumaleon-usage` | library | Token accounting: `describe` a request (chat, project, kind), `Scanner` for the usage in a response, list prices, `report`. No I/O. |
+| `claumaleon-acp` | library | A minimal Agent Client Protocol client over any stream; refuses every tool permission. |
 | `claumaleon-control` | library | The control protocol: request and response frames, versioned, bounded. |
 | `claumaleon-secrets` | contract | `SecretStore` with zeroized `Secret` values and its conformance suite. |
 | `claumaleon-secrets-keychain` | implementation | Generic passwords in the login Keychain. |
@@ -54,10 +55,22 @@ For a provider with `advisor = "emulate"`, `route` replaces Anthropic's `advisor
 
 Every consultation is its own usage record (kind `advisor`).
 
+## Antigravity
+
+With `[antigravity]` switched on, the proxy offers compaction requests and advisor consultations to the daemon's `Offloads` (the `Offloader` trait) before sending them anywhere:
+
+```
+proxy: compaction / advisor ─▶ Offloads ─▶ pending (app: approve / refuse, 120 s) ─▶ agy acp ─▶ text
+                                  │ refused, expired, failed ─▶ None ─▶ the usual route
+                                  └▶ antigravity.json (history, previews)
+proxy: text ─▶ Anthropic message (JSON or SSE) to Claude Code + usage record (target antigravity)
+```
+
 ## State
 
 - `config.toml`: the only persistent routing state, written only by the daemon (validate, write atomically, then swap into `Routing`).
 - The Keychain: `provider.<id>` per provider key, `ca.key` for the CA's private key.
 - `ca.pem`: the CA certificate, public, the value of `NODE_EXTRA_CA_CERTS`.
 - `usage.jsonl`: one JSON line per inference request (time, target, model, session, project, kind, tokens, status, duration), mode 0600, 90 days and 50 000 records at most; never keys or content.
+- `antigravity.json`: the latest 100 requests handed to Antigravity (prompt preview, answer up to 16 KiB, state, tokens), mode 0600.
 - `control.sock`: mode 0600 in a 0700 directory; the daemon also checks the peer's uid.

@@ -3,18 +3,20 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use claumaleon_route::offload::{AnswerUsage, compact_prompt, message, message_events};
 use claumaleon_route::{
     ANTHROPIC_HOST, Credential, MAX_BODY_BYTES, ProviderId, RouteError, Target, credential,
-    is_inference, resolve, route, strip_client_betas,
+    emulate_advisor, is_inference, resolve, route, strip_client_betas,
 };
 use claumaleon_secrets::SecretStore;
-use claumaleon_usage::describe;
+use claumaleon_usage::{RequestInfo, TaskKind, describe};
 use http_body_util::{BodyExt, Limited};
 use hudsucker::hyper::{Method, Request, Response, StatusCode, Version, header};
 use hudsucker::{Body, HttpContext, HttpHandler, RequestOrResponse};
 
 use crate::emulate::Emulation;
-use crate::tap::{Pending, UsageSink, now_ms, tap};
+use crate::offload::{OFFLOAD_TARGET, OffloadJob, Offloader};
+use crate::tap::{Pending, UsageSink, now_ms, submit, tap};
 use crate::{Routing, provider_key_name};
 
 /// The path whose responses carry usage (`count_tokens` below it does not).
@@ -71,6 +73,7 @@ pub(crate) struct Handler {
     secrets: Arc<dyn SecretStore>,
     client: reqwest::Client,
     sink: UsageSink,
+    offloader: Arc<dyn Offloader>,
     pending: Option<Pending>,
 }
 
@@ -80,14 +83,79 @@ impl Handler {
         secrets: Arc<dyn SecretStore>,
         client: reqwest::Client,
         sink: UsageSink,
+        offloader: Arc<dyn Offloader>,
     ) -> Self {
         Self {
             routing,
             secrets,
             client,
             sink,
+            offloader,
             pending: None,
         }
+    }
+
+    /// Hands a compaction to the offloader; `None` sends it the usual way.
+    async fn compact(
+        &self,
+        bytes: &[u8],
+        info: &RequestInfo,
+        at_ms: u64,
+        started: Instant,
+    ) -> Option<Response<Body>> {
+        let prompt = compact_prompt(bytes).ok()?;
+        let job = OffloadJob {
+            kind: TaskKind::Compact,
+            session: info.session.clone(),
+            project: info.project.clone(),
+            model: info.model.clone(),
+            prompt,
+        };
+        let answer = self.offloader.offload(job).await?;
+        tracing::info!(model = %answer.model, "compaction handed to antigravity");
+        let pending = Pending {
+            at_ms,
+            started,
+            target: OFFLOAD_TARGET.to_owned(),
+            info: info.clone(),
+            renamed: false,
+        };
+        submit(
+            &self.sink,
+            pending.record(
+                TaskKind::Compact,
+                Some(&answer.model),
+                answer.tokens,
+                200,
+                Some("end_turn".to_owned()),
+            ),
+        );
+        let id = format!("msg_claumaleon_{at_ms}");
+        let model = info.model.as_deref().unwrap_or(&answer.model);
+        let usage = AnswerUsage {
+            input: answer.tokens.input,
+            output: answer.tokens.output,
+            cache_read: answer.tokens.cache_read,
+        };
+        let (body, content_type) = if info.stream {
+            (
+                message_events(&id, model, &answer.text, usage),
+                "text/event-stream",
+            )
+        } else {
+            (
+                message(&id, model, &answer.text, usage)
+                    .to_string()
+                    .into_bytes(),
+                "application/json",
+            )
+        };
+        let mut res = Response::new(Body::from(body));
+        res.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static(content_type),
+        );
+        Some(res)
     }
 
     async fn decide(&mut self, req: Request<Body>) -> Result<RequestOrResponse, Refusal> {
@@ -121,6 +189,13 @@ impl Handler {
             })?
             .to_bytes();
         let info = describe(&parts.headers, &bytes);
+        if accounted
+            && info.kind == TaskKind::Compact
+            && config.antigravity.compact
+            && let Some(res) = self.compact(&bytes, &info, at_ms, started).await
+        {
+            return Ok(res.into());
+        }
         let target = resolve(&config, info.model.as_deref());
         let mut pending = Pending {
             at_ms,
@@ -130,6 +205,27 @@ impl Handler {
             renamed: false,
         };
         let Target::Provider(id) = target else {
+            // The subscription runs its advisor itself unless Antigravity takes the advice.
+            let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+            if accounted
+                && config.antigravity.advisor
+                && let Ok(Some(mut routed)) = emulate_advisor(path, &parts.headers, &bytes)
+                && let Some(spec) = routed.advisor.take()
+            {
+                tracing::info!(advisor = %spec.model, "subscription, advisor emulated");
+                let emulation = Emulation {
+                    client: self.client.clone(),
+                    config: config.clone(),
+                    secrets: self.secrets.clone(),
+                    sink: self.sink.clone(),
+                    offloader: self.offloader.clone(),
+                    routed,
+                    spec,
+                    original: parts.headers,
+                    pending,
+                };
+                return Ok(emulation.run().await.into());
+            }
             self.pending = accounted.then_some(pending);
             return Ok(Request::from_parts(parts, Body::from(bytes)).into());
         };
@@ -162,6 +258,7 @@ impl Handler {
                 config: config.clone(),
                 secrets: self.secrets.clone(),
                 sink: self.sink.clone(),
+                offloader: self.offloader.clone(),
                 routed,
                 spec,
                 original: parts.headers,

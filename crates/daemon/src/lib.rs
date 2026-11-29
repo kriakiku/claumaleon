@@ -4,9 +4,11 @@
 //! is validated, written to disk (atomically, mode 0600) and only then put in force for the
 //! proxy. [`Daemon::serve`] answers requests on a Unix socket, one JSON line each, for clients
 //! running as the socket owner only. [`Daemon::record_usage`] stores the proxy's usage records
-//! ([`UsageLog`]), which `usage` requests report on.
+//! ([`UsageLog`]), which `usage` requests report on. [`Offloads`] runs what the proxy hands to
+//! Antigravity and keeps its history.
 
 mod claude;
+mod offloads;
 mod store;
 mod usage;
 
@@ -26,6 +28,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
 pub use claude::{ClaudeError, ClaudeTarget, MAX_SETTINGS_BYTES};
+pub use offloads::{
+    APPROVAL_TIMEOUT, Agent, AgentAnswer, MAX_ENTRIES, MAX_RUNNING, Offloads, RUN_TIMEOUT,
+    SIGN_IN_TIMEOUT, gemini_key_name,
+};
 pub use store::{StoreError, load_config, save_config};
 pub use usage::{MAX_RECORDS, RETENTION_MS, UsageLog};
 
@@ -40,18 +46,28 @@ pub struct Daemon {
     claude: ClaudeTarget,
     write: Mutex<()>,
     usage: std::sync::Mutex<UsageLog>,
+    offloads: Offloads,
+}
+
+/// Milliseconds since the Unix epoch.
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl Daemon {
     /// A daemon over `routing` (already holding the configuration read from `config_path`).
     /// `claude` says where Claude Code's settings are and what they should point at; its proxy
-    /// URL and CA path are also reported in [`Status`]. `usage` holds the usage stored so far.
+    /// URL and CA path are also reported in [`Status`]. `usage` holds the usage stored so far;
+    /// `offloads` the requests handed to Antigravity (the proxy's offloader).
     pub fn new(
         routing: Arc<Routing>,
         secrets: Arc<dyn SecretStore>,
         config_path: PathBuf,
         claude: ClaudeTarget,
         usage: UsageLog,
+        offloads: Offloads,
     ) -> Self {
         Self {
             routing,
@@ -60,6 +76,7 @@ impl Daemon {
             claude,
             write: Mutex::new(()),
             usage: std::sync::Mutex::new(usage),
+            offloads,
         }
     }
 
@@ -111,13 +128,40 @@ impl Daemon {
             ca_cert: self.claude.ca_cert.clone(),
             claude: claude::link(&self.claude),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            antigravity: Box::new(config.antigravity.clone()),
+            gemini_key: matches!(self.secrets.get(&gemini_key_name()).await, Ok(Some(_))),
+            offloads_pending: self.offloads.pending(),
         }
     }
 
     /// Applies `request`; on success the answer is the state afterwards.
     pub async fn handle(&self, request: Request) -> Response {
-        if let Request::Usage { since_ms } = request {
-            return Response::Usage(Box::new(self.usage_report(since_ms)));
+        match request {
+            Request::Usage { since_ms } => {
+                return Response::Usage(Box::new(self.usage_report(since_ms)));
+            }
+            Request::Antigravity => return self.antigravity(),
+            Request::DecideOffload { id, approve } => {
+                self.offloads.decide(id, approve);
+                return self.antigravity();
+            }
+            Request::ProbeAntigravity => {
+                self.offloads.probe().await;
+                return self.antigravity();
+            }
+            Request::ClearOffloads => {
+                self.offloads.clear();
+                return self.antigravity();
+            }
+            Request::SignInAntigravity => {
+                self.offloads.sign_in();
+                return self.antigravity();
+            }
+            Request::SignOutAntigravity => {
+                self.offloads.sign_out().await;
+                return self.antigravity();
+            }
+            _ => {}
         }
         let result = {
             let _guard = self.write.lock().await;
@@ -129,9 +173,50 @@ impl Daemon {
         }
     }
 
+    fn antigravity(&self) -> Response {
+        Response::Antigravity(Box::new(self.offloads.report()))
+    }
+
     async fn apply(&self, request: Request) -> Result<(), Failure> {
         match request {
-            Request::Status | Request::Usage { .. } => Ok(()),
+            Request::Status
+            | Request::Usage { .. }
+            | Request::Antigravity
+            | Request::DecideOffload { .. }
+            | Request::ProbeAntigravity
+            | Request::ClearOffloads
+            | Request::SignInAntigravity
+            | Request::SignOutAntigravity => Ok(()),
+            Request::SetGeminiKey { key } => {
+                let secret = Secret::new(key.expose().as_bytes().to_vec())
+                    .map_err(|e| fail(ErrorCode::BadRequest, e))?;
+                self.secrets
+                    .put(&gemini_key_name(), &secret)
+                    .await
+                    .map_err(secrets_failed)
+            }
+            Request::DeleteGeminiKey => {
+                if self.routing.current().antigravity.api_key {
+                    return Err(fail(
+                        ErrorCode::InUse,
+                        "Antigravity signs in with this key; switch it to the Google account first",
+                    ));
+                }
+                self.secrets
+                    .delete(&gemini_key_name())
+                    .await
+                    .map_err(secrets_failed)
+            }
+            Request::SetAntigravity { settings } => {
+                if settings.api_key
+                    && !matches!(self.secrets.get(&gemini_key_name()).await, Ok(Some(_)))
+                {
+                    return Err(fail(ErrorCode::NoKey, "no Gemini API key stored"));
+                }
+                let mut c = (*self.routing.current()).clone();
+                c.antigravity = settings;
+                self.commit(c)
+            }
             Request::Switch { target } => self.switch(target).await,
             Request::PutProvider { id, provider } => {
                 let mut c = (*self.routing.current()).clone();

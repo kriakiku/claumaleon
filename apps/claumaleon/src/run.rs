@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use claumaleon_daemon::{ClaudeTarget, Daemon, UsageLog, load_config};
-use claumaleon_proxy::{CaMaterial, Routing, ca_key_name, proxy_url, serve};
+use claumaleon_daemon::{ClaudeTarget, Daemon, Offloads, UsageLog, load_config};
+use claumaleon_proxy::{CaMaterial, Offloader, Routing, ca_key_name, proxy_url, serve};
 use claumaleon_secrets::{Secret, SecretStore};
 use claumaleon_secrets_keychain::KeychainStore;
 use tokio::net::{TcpListener, UnixListener};
@@ -17,6 +17,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
+use crate::agent::AgyAgent;
 use crate::paths::Paths;
 
 /// Usage records waiting to be stored; more are dropped (and not counted) while the disk lags.
@@ -76,6 +77,17 @@ pub async fn run(paths: &Paths, listen: SocketAddr) -> Result<()> {
         move || UsageLog::open(path, now_ms())
     })
     .await?;
+    let offloads = tokio::task::spawn_blocking({
+        let routing = routing.clone();
+        let agent = Arc::new(AgyAgent::new(
+            paths.antigravity_workspace.clone(),
+            secrets.clone(),
+        ));
+        let path = paths.antigravity.clone();
+        move || Offloads::open(routing, agent, path)
+    })
+    .await?;
+    let offloader: Arc<dyn Offloader> = Arc::new(offloads.clone());
     let daemon = Arc::new(Daemon::new(
         routing.clone(),
         secrets.clone(),
@@ -90,6 +102,7 @@ pub async fn run(paths: &Paths, listen: SocketAddr) -> Result<()> {
                 .to_owned(),
         },
         usage_log,
+        offloads,
     ));
     let (usage_tx, usage_rx) = mpsc::channel(USAGE_QUEUE);
     let recorder = tokio::spawn(daemon.clone().record_usage(usage_rx));
@@ -100,7 +113,7 @@ pub async fn run(paths: &Paths, listen: SocketAddr) -> Result<()> {
     };
     let proxy = tokio::spawn({
         let shutdown = stopped(stop_rx.clone());
-        async move { serve(tcp, &ca, routing, secrets, usage_tx, shutdown).await }
+        async move { serve(tcp, &ca, routing, secrets, usage_tx, offloader, shutdown).await }
     });
     let control = tokio::spawn(daemon.serve(unix, owner_uid, stopped(stop_rx)));
     tracing::info!(%listen, "claumaleon running");
@@ -122,7 +135,7 @@ pub async fn run(paths: &Paths, listen: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

@@ -69,11 +69,19 @@ struct DaemonStatus: Decodable, Sendable {
     let claude: ClaudeLink
     /// The daemon's version (older daemons do not send it).
     let version: String?
+    /// What is handed to Antigravity (absent from older daemons).
+    let antigravity: AntigravitySettings?
+    /// Handed-over requests waiting for approval.
+    let offloadsPending: Int?
+    /// Whether a Gemini API key for Antigravity is stored.
+    let geminiKey: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case active, routes, providers, claude, version
+        case active, routes, providers, claude, version, antigravity
         case proxyURL = "proxy_url"
         case caCert = "ca_cert"
+        case offloadsPending = "offloads_pending"
+        case geminiKey = "gemini_key"
     }
 }
 
@@ -82,6 +90,7 @@ private struct ResponseFrame: Decodable {
     let ok: Bool
     let status: DaemonStatus?
     let usage: UsageReport?
+    let antigravity: AntigravityReport?
     let error: Failure?
 }
 
@@ -114,6 +123,15 @@ enum ControlRequest: Sendable {
     case deleteKey(String)
     case connectClaude(Bool)
     case usage(sinceMs: Int64)
+    case setAntigravity(AntigravitySettings)
+    case antigravity
+    case decideOffload(id: Int64, approve: Bool)
+    case probeAntigravity
+    case clearOffloads
+    case signInAntigravity
+    case signOutAntigravity
+    case setGeminiKey(String)
+    case deleteGeminiKey
 
     var json: [String: Any] {
         var frame: [String: Any] = ["v": protocolVersion]
@@ -146,6 +164,28 @@ enum ControlRequest: Sendable {
         case .usage(let sinceMs):
             frame["op"] = "usage"
             frame["since_ms"] = sinceMs
+        case .setAntigravity(let settings):
+            frame["op"] = "set_antigravity"
+            frame["settings"] = settings.json
+        case .antigravity:
+            frame["op"] = "antigravity"
+        case .decideOffload(let id, let approve):
+            frame["op"] = "decide_offload"
+            frame["id"] = id
+            frame["approve"] = approve
+        case .probeAntigravity:
+            frame["op"] = "probe_antigravity"
+        case .clearOffloads:
+            frame["op"] = "clear_offloads"
+        case .signInAntigravity:
+            frame["op"] = "sign_in_antigravity"
+        case .signOutAntigravity:
+            frame["op"] = "sign_out_antigravity"
+        case .setGeminiKey(let key):
+            frame["op"] = "set_gemini_key"
+            frame["key"] = key
+        case .deleteGeminiKey:
+            frame["op"] = "delete_gemini_key"
         }
         return frame
     }
@@ -192,10 +232,18 @@ struct ControlClient: Sendable {
         throw ControlError.malformed
     }
 
-    private func send(_ request: ControlRequest) throws -> ResponseFrame {
+    /// The Antigravity history after `request` (`antigravity`, `decide_offload`,
+    /// `probe_antigravity` or `clear_offloads`). Blocks; call off the main actor.
+    func antigravity(_ request: ControlRequest, timeout: Int = 5) throws -> AntigravityReport {
+        let frame = try send(request, timeout: timeout)
+        if frame.ok, let report = frame.antigravity { return report }
+        throw ControlError.malformed
+    }
+
+    private func send(_ request: ControlRequest, timeout: Int = 5) throws -> ResponseFrame {
         var payload = try JSONSerialization.data(withJSONObject: request.json)
         payload.append(0x0A)
-        let line = try exchange(payload)
+        let line = try exchange(payload, timeout: timeout)
         guard let frame = try? JSONDecoder().decode(ResponseFrame.self, from: line),
               frame.v == protocolVersion
         else { throw ControlError.malformed }
@@ -203,12 +251,12 @@ struct ControlClient: Sendable {
         return frame
     }
 
-    private func exchange(_ payload: Data) throws -> Data {
+    private func exchange(_ payload: Data, timeout seconds: Int) throws -> Data {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw ControlError.io }
         defer { close(fd) }
 
-        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        var timeout = timeval(tv_sec: seconds, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 

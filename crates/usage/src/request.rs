@@ -21,8 +21,10 @@ pub enum TaskKind {
     Main,
     /// A subagent (Task, Explore, Plan, …): tools, a subagent system prompt.
     Subagent,
-    /// No tools: titles, summaries, suggestions, compaction and other background calls.
+    /// No tools: titles, summaries, suggestions and other background calls.
     Utility,
+    /// Claude Code compacting the conversation (with or without tools).
+    Compact,
     /// A consultation of the advisor run by the proxy.
     Advisor,
 }
@@ -64,7 +66,9 @@ pub fn describe(headers: &HeaderMap, body: &[u8]) -> RequestInfo {
         .get("tools")
         .and_then(Value::as_array)
         .is_some_and(|t| !t.is_empty());
-    let kind = if !has_tools {
+    let kind = if claumaleon_route::offload::is_compact(&v) {
+        TaskKind::Compact
+    } else if !has_tools {
         TaskKind::Utility
     } else if is_subagent(&system) {
         TaskKind::Subagent
@@ -176,6 +180,11 @@ mod tests {
             d(&json!({"system": "Write a title"})).kind,
             TaskKind::Utility
         );
+        let compact = d(&json!({
+            "tools": [{"name": "Read"}],
+            "messages": [{"role": "user", "content": "Your task is to create a detailed summary of the conversation so far."}],
+        }));
+        assert_eq!(compact.kind, TaskKind::Compact);
 
         let mut h = HeaderMap::new();
         h.insert(SESSION_HEADER, HeaderValue::from_static("from-header"));

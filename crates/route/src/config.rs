@@ -320,6 +320,40 @@ pub struct Config {
     /// Providers by id.
     #[serde(default)]
     pub providers: BTreeMap<ProviderId, Provider>,
+    /// Which tasks go to Antigravity instead.
+    #[serde(default, skip_serializing_if = "Antigravity::is_off")]
+    pub antigravity: Antigravity,
+}
+
+/// Tasks handed to Antigravity (through its `agy acp` agent) instead of the request's target.
+///
+/// Every handed-over request waits for the user's approval in the app unless `auto_approve`
+/// is set; a refused, expired or failed one goes to its usual target as if nothing happened.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Antigravity {
+    /// Claude Code's conversation compaction.
+    pub compact: bool,
+    /// Consultations of the advisor tool (emulated for the subscription too).
+    pub advisor: bool,
+    /// Run handed-over requests without asking.
+    pub auto_approve: bool,
+    /// Sign the agent in with the stored Gemini API key instead of the Google account it is
+    /// signed in with.
+    pub api_key: bool,
+    /// Antigravity's model (its `model` session option); its own default when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Antigravity's thinking level (its `thought_level` session option).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought_level: Option<String>,
+}
+
+impl Antigravity {
+    /// Whether nothing is handed over and nothing is set.
+    pub fn is_off(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 fn subscription() -> Target {
@@ -332,6 +366,7 @@ impl Default for Config {
             default: Target::Subscription,
             routes: Vec::new(),
             providers: BTreeMap::new(),
+            antigravity: Antigravity::default(),
         }
     }
 }
@@ -381,6 +416,12 @@ impl Config {
                     check_text(prefix).map_err(|()| ConfigError::InvalidText(name))?;
                 }
             }
+        }
+        for value in [&self.antigravity.model, &self.antigravity.thought_level]
+            .into_iter()
+            .flatten()
+        {
+            check_text(value).map_err(|()| ConfigError::InvalidText("antigravity"))?;
         }
         for target in std::iter::once(&self.default).chain(self.routes.iter().map(|r| &r.target)) {
             if let Some(id) = target.provider()
@@ -460,6 +501,23 @@ auth = "x-api-key"
         );
         assert_eq!(c.providers.len(), 2);
         assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
+    }
+
+    #[test]
+    fn antigravity_settings_round_trip_and_are_checked() {
+        let c = Config::parse(
+            "[antigravity]\ncompact = true\nauto_approve = true\nmodel = \"gemini-4-neon\"\n",
+        )
+        .unwrap();
+        assert!(c.antigravity.compact && c.antigravity.auto_approve && !c.antigravity.advisor);
+        assert_eq!(c.antigravity.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
+        assert!(!Config::default().to_toml().contains("antigravity"));
+        assert_eq!(
+            Config::parse("[antigravity]\nmodel = \"two words\"\n"),
+            Err(ConfigError::InvalidText("antigravity"))
+        );
+        assert!(Config::parse("[antigravity]\nunknown = 1\n").is_err());
     }
 
     #[test]

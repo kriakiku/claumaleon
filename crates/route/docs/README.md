@@ -7,7 +7,15 @@ Routing configuration and the pure rewrite of Claude Code requests. No I/O, no c
 `Config::parse` reads TOML (at most `MAX_CONFIG_BYTES`) and validates it; `Config::to_toml` writes it back (providers in id order, deterministic).
 
 ```toml
-default = "relay"                 # "subscription" or a provider id
+default = "relay"
+
+[antigravity]                     # hand tasks to Antigravity (`agy acp`); all off by default
+compact = true                    # Claude Code's compaction
+advisor = true                    # advisor consultations
+auto_approve = false              # else each waits for approval in the app
+api_key = false                   # sign in with the stored Gemini API key, not the Google account
+model = "gemini-3.8-flash"        # optional; the agent's default otherwise
+thought_level = "low"             # optional                 # "subscription" or a provider id
 
 [[routes]]                        # tried in order, first match wins
 model = "claude-haiku-*"          # exact name, or prefix + one trailing `*`
@@ -36,6 +44,8 @@ Guarantees: every target names an existing provider; provider ids are `[a-z0-9-]
 
 Advisor (`advisor` module): with `emulate`, `route` swaps the `advisor_*` tool for an ordinary `advisor` tool and returns its `AdvisorSpec` (model, max tokens, uses) in `Routed::advisor`; history `server_tool_use` + `advisor_tool_result` become `tool_use` + `tool_result` (redacted advice becomes a placeholder, unanswered calls are removed). With `drop`, the tool, its blocks and a forced `tool_choice` go. With either, `advisor-tool-*` betas are removed. `continue_turn` appends the provider's turn and the advice; `advisor_body` builds the advisor's request from a bounded text transcript; `advice_of` reads its answer; `error_code` maps HTTP statuses to Anthropic's advisor error codes.
 
+Antigravity: the `[antigravity]` section (`compact`, `advisor`, `auto_approve`, `api_key`, optional `model` and `thought_level`, checked as texts; left out of the file while all off). `offload` module: `is_compact(request)`, `compact_prompt(body)` (a summarizing preamble and a text transcript of up to 2 MiB) and `advisor_prompt(body, in_progress)` (the advisor's instructions, "no tools", a transcript of up to 400 KiB), and `message` / `message_events` to answer Claude Code with the agent's text as an Anthropic message (JSON, or the SSE sequence). `emulate_advisor(path, headers, body)`: a subscription request whose advisor tool is emulated on its own credentials (host and framing headers and `advisor-tool-*` betas removed); `None` without an advisor tool.
+
 Streams: `sse::Decoder` (incremental, events at most `MAX_EVENT_BYTES`, fails for good on oversize or bad UTF-8) and `sse::Event::encode`; `message::MessageBuilder` rebuilds a message from stream events (text, thinking, tool input JSON, citations, usage), bounded by `MAX_BODY_BYTES`.
 
-Tests: unit tests, proptests for the parsers and for "the subscription token never survives"; fuzz targets `route_config`, `route_request` (all three advisor modes) and `response_stream` (SSE, message rebuilding, advisor helpers).
+Tests: unit tests, proptests for the parsers and for "the subscription token never survives"; fuzz targets `route_config`, `route_request` (all three advisor modes) `response_stream` (SSE, message rebuilding, advisor helpers) and `offload_request` (compaction detection, prompts, synthesized answers).

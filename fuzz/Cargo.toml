@@ -19,6 +19,7 @@ serde_json = "1"
 claumaleon-route = { path = "../crates/route" }
 claumaleon-control = { path = "../crates/control" }
 claumaleon-usage = { path = "../crates/usage" }
+claumaleon-acp = { path = "../crates/acp" }
 
 [[bin]]
 name = "route_config"
@@ -44,6 +45,20 @@ bench = false
 [[bin]]
 name = "response_stream"
 path = "fuzz_targets/response_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "acp_line"
+path = "fuzz_targets/acp_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "offload_request"
+path = "fuzz_targets/offload_request.rs"
 test = false
 doc = false
 bench = false

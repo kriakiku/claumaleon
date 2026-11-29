@@ -14,6 +14,7 @@ use claumaleon_route::advisor::{
     error_code, result_block, server_tool_use_block,
 };
 use claumaleon_route::message::MessageBuilder;
+use claumaleon_route::offload::advisor_prompt;
 use claumaleon_route::sse::{Decoder, Event};
 use claumaleon_route::{ANTHROPIC_HOST, Config, MAX_BODY_BYTES, Routed, Target, resolve, route};
 use claumaleon_secrets::SecretStore;
@@ -25,6 +26,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::handler::error_response;
+use crate::offload::{OFFLOAD_TARGET, OffloadJob, Offloader};
 use crate::provider_key_name;
 use crate::tap::{Pending, UsageSink, channel, now_ms, submit};
 
@@ -45,6 +47,8 @@ pub(crate) struct Emulation {
     pub(crate) config: Arc<Config>,
     pub(crate) secrets: Arc<dyn SecretStore>,
     pub(crate) sink: UsageSink,
+    /// Takes consultations when the configuration hands the advisor to Antigravity.
+    pub(crate) offloader: Arc<dyn Offloader>,
     /// The request rewritten for the executor's provider.
     pub(crate) routed: Routed,
     pub(crate) spec: AdvisorSpec,
@@ -109,6 +113,23 @@ async fn send(tx: &mpsc::Sender<Bytes>, name: &str, data: &Value) -> Result<(), 
     tx.send(Bytes::from(bytes))
         .await
         .map_err(|_| Stop::ClientGone)
+}
+
+/// Waits for `work`, sending `tx` a `ping` every [`PING_EVERY`] meanwhile.
+async fn pinging<F: Future>(work: F, tx: Option<&mpsc::Sender<Bytes>>) -> Result<F::Output, Stop> {
+    tokio::pin!(work);
+    let mut tick = tokio::time::interval(PING_EVERY);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            r = &mut work => return Ok(r),
+            _ = tick.tick() => {
+                if let Some(tx) = tx {
+                    send(tx, "ping", &json!({"type": "ping"})).await?;
+                }
+            }
+        }
+    }
 }
 
 /// What the stream of one turn has produced so far.
@@ -482,6 +503,13 @@ impl Emulation {
         tx: Option<&mpsc::Sender<Bytes>>,
         turn: &mut Turn,
     ) -> Result<Advice, Stop> {
+        if self.config.antigravity.advisor
+            && let Some(advice) = self
+                .consult_antigravity(body, in_progress, tx, turn)
+                .await?
+        {
+            return Ok(advice);
+        }
         let at_ms = now_ms();
         let started = Instant::now();
         let target = resolve(&self.config, Some(&self.spec.model)).clone();
@@ -495,20 +523,7 @@ impl Emulation {
                 .map_err(|_| "unavailable")?;
             Ok::<_, &'static str>((status, bytes))
         };
-        let work = tokio::time::timeout(ADVISOR_TIMEOUT, work);
-        tokio::pin!(work);
-        let mut tick = tokio::time::interval(PING_EVERY);
-        tick.tick().await;
-        let outcome = loop {
-            tokio::select! {
-                r = &mut work => break r,
-                _ = tick.tick() => {
-                    if let Some(tx) = tx {
-                        send(tx, "ping", &json!({"type": "ping"})).await?;
-                    }
-                }
-            }
-        };
+        let outcome = pinging(tokio::time::timeout(ADVISOR_TIMEOUT, work), tx).await?;
 
         let (advice, status, tokens, model) = match outcome {
             Err(_) => (
@@ -562,6 +577,58 @@ impl Emulation {
             pending.record(TaskKind::Advisor, model.as_deref(), tokens, status, stop),
         );
         Ok(advice)
+    }
+
+    /// Asks Antigravity instead of the advisor model; `None` when it did not answer (refused,
+    /// not approved in time, failed), so the advisor model is asked after all.
+    async fn consult_antigravity(
+        &self,
+        body: &[u8],
+        in_progress: &[Value],
+        tx: Option<&mpsc::Sender<Bytes>>,
+        turn: &mut Turn,
+    ) -> Result<Option<Advice>, Stop> {
+        let Ok(prompt) = advisor_prompt(body, in_progress) else {
+            return Ok(None);
+        };
+        let at_ms = now_ms();
+        let started = Instant::now();
+        let job = OffloadJob {
+            kind: TaskKind::Advisor,
+            session: self.pending.info.session.clone(),
+            project: self.pending.info.project.clone(),
+            model: Some(self.spec.model.clone()),
+            prompt,
+        };
+        let Some(answer) = pinging(self.offloader.offload(job), tx).await? else {
+            return Ok(None);
+        };
+        tracing::info!(model = %answer.model, "advisor consultation handed to antigravity");
+        turn.iterations.push(iteration(
+            "advisor_message",
+            Some(&answer.model),
+            &answer.tokens,
+        ));
+        let mut info = self.pending.info.clone();
+        info.model = Some(answer.model.clone());
+        let pending = Pending {
+            at_ms,
+            started,
+            target: OFFLOAD_TARGET.to_owned(),
+            info,
+            renamed: false,
+        };
+        submit(
+            &self.sink,
+            pending.record(
+                TaskKind::Advisor,
+                Some(&answer.model),
+                answer.tokens,
+                200,
+                Some("end_turn".to_owned()),
+            ),
+        );
+        Ok(Some(Advice::Text(answer.text)))
     }
 
     async fn advisor_request(

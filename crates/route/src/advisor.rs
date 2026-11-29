@@ -41,7 +41,7 @@ It takes no input: the advisor reads the whole conversation, including your work
 this turn, and answers with a plan, risks or a course correction. Call it before committing \
 to an approach on a non-trivial task, when stuck, and before declaring a hard task done.";
 
-const ADVISOR_SYSTEM: &str = "You are the advisor of an AI coding agent, the executor. You \
+pub(crate) const ADVISOR_SYSTEM: &str = "You are the advisor of an AI coding agent, the executor. You \
 are given the executor's transcript: its system prompt, its tools, the conversation and its \
 work in progress. The executor has paused to consult you. Give strategic guidance: the plan \
 or approach to take, the tricky parts, failure modes it has not ruled out, and a course \
@@ -344,7 +344,7 @@ pub fn advisor_body(
     for_subscription: bool,
 ) -> Result<Vec<u8>, RouteError> {
     let map: Map<String, Value> = serde_json::from_slice(body).map_err(|_| RouteError::Body)?;
-    let transcript = transcript(&map, in_progress);
+    let transcript = transcript(&map, in_progress, MAX_TRANSCRIPT_BYTES);
     let mut system = Vec::new();
     if for_subscription {
         system.push(json!({"type": "text", "text": CLAUDE_CODE_IDENTITY}));
@@ -445,7 +445,9 @@ fn render_message(m: &Value) -> String {
     format!("<{role}>\n{body}\n</{role}>\n")
 }
 
-fn transcript(map: &Map<String, Value>, in_progress: &[Value]) -> String {
+/// The request as quoted text: system prompt, tool names, then as many of the latest messages
+/// (and `in_progress`, the turn so far) as fit in `max` bytes.
+pub(crate) fn transcript(map: &Map<String, Value>, in_progress: &[Value], max: usize) -> String {
     let mut head = String::from("<transcript>\n<system>\n");
     head.push_str(&truncate(&text_of(map.get("system")), MAX_SYSTEM_BYTES));
     head.push_str("\n</system>\n<tools>\n");
@@ -472,7 +474,7 @@ fn transcript(map: &Map<String, Value>, in_progress: &[Value]) -> String {
             &json!({"role": "assistant", "content": in_progress}),
         ));
     }
-    let budget = MAX_TRANSCRIPT_BYTES.saturating_sub(head.len());
+    let budget = max.saturating_sub(head.len());
     let mut kept = Vec::new();
     let mut used = 0;
     for m in messages.iter().rev() {

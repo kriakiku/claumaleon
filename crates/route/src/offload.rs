@@ -1,0 +1,229 @@
+//! Tasks handed to another agent (Antigravity) instead of the request's target: recognizing
+//! them, the prompt the agent gets, and the Messages API answer Claude Code gets back.
+//!
+//! The agent takes plain text and answers with plain text, so a request becomes one prompt
+//! (its transcript and what to do with it) and the agent's text becomes one assistant message
+//! with a single text block, as JSON or as the event stream the request asked for.
+
+use serde_json::{Map, Value, json};
+
+use crate::advisor::{ADVISOR_SYSTEM, transcript};
+use crate::rewrite::RouteError;
+use crate::sse::Event;
+
+/// The words every compaction instruction of Claude Code starts with ("… of the conversation so
+/// far", "… of this conversation", "… of the RECENT portion of the conversation").
+pub const COMPACT_MARKER: &str = "Your task is to create a detailed summary of";
+
+/// The longest transcript in a compaction prompt, in bytes: about half a million tokens, well
+/// over the context Claude Code compacts at.
+pub const MAX_COMPACT_TRANSCRIPT_BYTES: usize = 2 * 1024 * 1024;
+
+/// The longest transcript in an advisor prompt, in bytes.
+pub const MAX_ADVISOR_TRANSCRIPT_BYTES: usize = 400 * 1024;
+
+const COMPACT_PREAMBLE: &str = "You are compacting the conversation of an AI coding agent \
+(Claude Code) so that it can continue its work in a fresh context. Its transcript follows. The \
+last user message of the transcript holds the exact instructions for the summary: follow them \
+and answer with the summary only, in the format they ask for, in the language they use. Do not \
+use any tools and do not read or change files: everything you need is in the transcript.";
+
+const NO_TOOLS: &str = "Do not use any tools and do not read or change files: answer from the \
+transcript alone.";
+
+/// Whether a Messages request (parsed) is Claude Code compacting its conversation: its last
+/// message is the user's and carries [`COMPACT_MARKER`].
+pub fn is_compact(request: &Value) -> bool {
+    let Some(last) = request
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|m| m.last())
+    else {
+        return false;
+    };
+    if last.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    match last.get("content") {
+        Some(Value::String(s)) => s.contains(COMPACT_MARKER),
+        Some(Value::Array(blocks)) => blocks.iter().any(|b| {
+            b.get("type").and_then(Value::as_str) == Some("text")
+                && b.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.contains(COMPACT_MARKER))
+        }),
+        _ => false,
+    }
+}
+
+fn object(body: &[u8]) -> Result<Map<String, Value>, RouteError> {
+    serde_json::from_slice(body).map_err(|_| RouteError::Body)
+}
+
+/// The prompt that has the agent write the compaction summary of `body`.
+pub fn compact_prompt(body: &[u8]) -> Result<String, RouteError> {
+    let map = object(body)?;
+    Ok(format!(
+        "{COMPACT_PREAMBLE}\n\n{}",
+        transcript(&map, &[], MAX_COMPACT_TRANSCRIPT_BYTES)
+    ))
+}
+
+/// The prompt that has the agent advise the executor of `body`, whose current turn so far is
+/// `in_progress`.
+pub fn advisor_prompt(body: &[u8], in_progress: &[Value]) -> Result<String, RouteError> {
+    let map = object(body)?;
+    Ok(format!(
+        "{ADVISOR_SYSTEM} {NO_TOOLS}\n\n{}\n\nGive the executor your advice now.",
+        transcript(&map, in_progress, MAX_ADVISOR_TRANSCRIPT_BYTES)
+    ))
+}
+
+/// Token counts of an answer, as the Messages API reports them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnswerUsage {
+    /// Prompt tokens not read from a cache.
+    pub input: u64,
+    /// Generated tokens, thinking included.
+    pub output: u64,
+    /// Prompt tokens read from a cache.
+    pub cache_read: u64,
+}
+
+impl AnswerUsage {
+    fn json(&self) -> Value {
+        json!({
+            "input_tokens": self.input,
+            "output_tokens": self.output,
+            "cache_read_input_tokens": self.cache_read,
+            "cache_creation_input_tokens": 0,
+        })
+    }
+}
+
+/// A finished assistant message holding `text`, as a non-streaming response body.
+pub fn message(id: &str, model: &str, text: &str, usage: AnswerUsage) -> Value {
+    json!({
+        "id": id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": usage.json(),
+    })
+}
+
+/// The same message as the event stream of a streaming response.
+pub fn message_events(id: &str, model: &str, text: &str, usage: AnswerUsage) -> Vec<u8> {
+    let mut start_usage = usage.json();
+    start_usage["output_tokens"] = json!(1);
+    let events = [
+        json!({"type": "message_start", "message": {
+            "id": id, "type": "message", "role": "assistant", "model": model, "content": [],
+            "stop_reason": null, "stop_sequence": null, "usage": start_usage,
+        }}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": usage.json()}),
+        json!({"type": "message_stop"}),
+    ];
+    let mut out = Vec::new();
+    for e in events {
+        let name = e["type"].as_str().unwrap_or("").to_owned();
+        out.extend(Event::new(name, e.to_string()).encode());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sse::Decoder;
+
+    fn compact_request() -> Value {
+        json!({
+            "model": "claude-sonnet-5",
+            "system": [{"type": "text", "text": "You are a helpful AI assistant tasked with summarizing conversations."}],
+            "messages": [
+                {"role": "user", "content": "build the parser"},
+                {"role": "assistant", "content": [{"type": "text", "text": "Built it."}]},
+                {"role": "user", "content": [{"type": "text", "text": "Your task is to create a detailed summary of the conversation so far."}]},
+            ],
+        })
+    }
+
+    #[test]
+    fn compaction_is_recognized_by_its_last_user_message() {
+        assert!(is_compact(&compact_request()));
+        let mut as_string = compact_request();
+        as_string["messages"][2]["content"] =
+            json!("Your task is to create a detailed summary of this conversation.");
+        assert!(is_compact(&as_string));
+        let mut earlier = compact_request();
+        earlier["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "go on"}));
+        assert!(!is_compact(&earlier));
+        let mut assistant = compact_request();
+        assistant["messages"][2]["role"] = json!("assistant");
+        assert!(!is_compact(&assistant));
+        assert!(!is_compact(&json!({"messages": []})));
+        assert!(!is_compact(&Value::Null));
+    }
+
+    #[test]
+    fn the_compact_prompt_keeps_the_instructions_last() {
+        let body = serde_json::to_vec(&compact_request()).unwrap();
+        let p = compact_prompt(&body).unwrap();
+        assert!(p.starts_with(COMPACT_PREAMBLE));
+        assert!(p.contains("build the parser"));
+        let instructions = p.find(COMPACT_MARKER).unwrap();
+        assert!(instructions > p.find("Built it.").unwrap());
+        assert!(compact_prompt(b"[]").is_err());
+    }
+
+    #[test]
+    fn the_advisor_prompt_carries_the_turn_so_far() {
+        let body = serde_json::to_vec(&compact_request()).unwrap();
+        let p = advisor_prompt(&body, &[json!({"type": "text", "text": "halfway"})]).unwrap();
+        assert!(p.starts_with(ADVISOR_SYSTEM));
+        assert!(p.contains("halfway"));
+        assert!(p.ends_with("Give the executor your advice now."));
+    }
+
+    #[test]
+    fn answers_are_messages_in_both_shapes() {
+        let usage = AnswerUsage {
+            input: 10,
+            output: 5,
+            cache_read: 2,
+        };
+        let m = message("msg_1", "claude-sonnet-5", "Summary.", usage);
+        assert_eq!(m["content"][0]["text"], "Summary.");
+        assert_eq!(m["usage"]["output_tokens"], 5);
+
+        let bytes = message_events("msg_1", "claude-sonnet-5", "line 1\nline 2", usage);
+        let mut events = Vec::new();
+        let mut d = Decoder::new();
+        d.push(&bytes, &mut events).unwrap();
+        d.finish(&mut events).unwrap();
+        let names: Vec<&str> = events.iter().map(|e| e.event.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        let delta: Value = serde_json::from_str(&events[2].data).unwrap();
+        assert_eq!(delta["delta"]["text"], "line 1\nline 2");
+    }
+}

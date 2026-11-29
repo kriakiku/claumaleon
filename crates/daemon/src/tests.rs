@@ -8,6 +8,32 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::*;
 
+/// An agent that is never installed.
+struct NoAgent;
+
+#[async_trait::async_trait]
+impl Agent for NoAgent {
+    async fn run(
+        &self,
+        _prompt: &str,
+        _settings: &claumaleon_route::Antigravity,
+    ) -> Result<AgentAnswer, String> {
+        Err("agy not found".into())
+    }
+    async fn probe(&self, _: &claumaleon_route::Antigravity) -> claumaleon_control::AgentState {
+        claumaleon_control::AgentState {
+            error: Some("agy not found".into()),
+            ..Default::default()
+        }
+    }
+    async fn sign_in(&self) -> Result<(), String> {
+        Err("agy not found".into())
+    }
+    async fn sign_out(&self) -> Result<(), String> {
+        Err("agy not found".into())
+    }
+}
+
 struct Fixture {
     daemon: Arc<Daemon>,
     secrets: Arc<MemoryStore>,
@@ -24,8 +50,10 @@ fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let secrets = Arc::new(MemoryStore::new());
     let store: Arc<dyn SecretStore> = secrets.clone();
+    let routing = Arc::new(Routing::new(Config::default()));
+    let offloads = Offloads::memory(routing.clone(), Arc::new(NoAgent));
     let daemon = Arc::new(Daemon::new(
-        Arc::new(Routing::new(Config::default())),
+        routing,
         store,
         dir.path().join("config.toml"),
         ClaudeTarget {
@@ -34,6 +62,7 @@ fn fixture() -> Fixture {
             ca_cert: "/tmp/ca.pem".into(),
         },
         UsageLog::memory(),
+        offloads,
     ));
     Fixture {
         daemon,
@@ -62,13 +91,14 @@ fn ok(r: Response) -> Status {
     match r {
         Response::Ok(s) => s,
         Response::Usage(_) => panic!("a usage report"),
+        Response::Antigravity(_) => panic!("an antigravity report"),
         Response::Err(f) => panic!("refused: {f:?}"),
     }
 }
 
 fn code(r: Response) -> ErrorCode {
     match r {
-        Response::Ok(_) | Response::Usage(_) => panic!("accepted"),
+        Response::Ok(_) | Response::Usage(_) | Response::Antigravity(_) => panic!("accepted"),
         Response::Err(f) => f.code,
     }
 }
@@ -377,4 +407,93 @@ async fn reports_usage_priced_per_provider() {
         report.totals.cost
     );
     assert_eq!(report.by_target.len(), 2);
+}
+
+#[tokio::test]
+async fn antigravity_settings_are_stored_and_reported() {
+    let f = fixture();
+    let settings = claumaleon_route::Antigravity {
+        compact: true,
+        auto_approve: true,
+        model: Some("gemini-3.8-flash".into()),
+        ..Default::default()
+    };
+    let st = ok(f
+        .daemon
+        .handle(Request::SetAntigravity {
+            settings: settings.clone(),
+        })
+        .await);
+    assert_eq!(*st.antigravity, settings);
+    assert_eq!(st.offloads_pending, 0);
+    let saved = std::fs::read_to_string(f.config_path()).unwrap();
+    assert!(saved.contains("[antigravity]") && saved.contains("gemini-3.8-flash"));
+
+    let bad = claumaleon_route::Antigravity {
+        model: Some("two words".into()),
+        ..Default::default()
+    };
+    match f
+        .daemon
+        .handle(Request::SetAntigravity { settings: bad })
+        .await
+    {
+        Response::Err(e) => assert_eq!(e.code, ErrorCode::InvalidConfig),
+        other => panic!("{other:?}"),
+    }
+
+    let keyed = claumaleon_route::Antigravity {
+        api_key: true,
+        ..settings.clone()
+    };
+    let refused = f
+        .daemon
+        .handle(Request::SetAntigravity {
+            settings: keyed.clone(),
+        })
+        .await;
+    assert_eq!(code(refused), ErrorCode::NoKey);
+    let st = ok(f
+        .daemon
+        .handle(Request::SetGeminiKey {
+            key: key("AIza-gemini"),
+        })
+        .await);
+    assert!(st.gemini_key);
+    assert_eq!(
+        f.secrets
+            .get(&gemini_key_name())
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        b"AIza-gemini"
+    );
+    let st = ok(f
+        .daemon
+        .handle(Request::SetAntigravity { settings: keyed })
+        .await);
+    assert!(st.antigravity.api_key);
+    assert_eq!(
+        code(f.daemon.handle(Request::DeleteGeminiKey).await),
+        ErrorCode::InUse
+    );
+    ok(f.daemon.handle(Request::SetAntigravity { settings }).await);
+    assert!(!ok(f.daemon.handle(Request::DeleteGeminiKey).await).gemini_key);
+
+    let Response::Antigravity(r) = f.daemon.handle(Request::ProbeAntigravity).await else {
+        panic!("not a report");
+    };
+    assert_eq!(r.agent.unwrap().error.as_deref(), Some("agy not found"));
+    let Response::Antigravity(r) = f
+        .daemon
+        .handle(Request::DecideOffload {
+            id: 9,
+            approve: true,
+        })
+        .await
+    else {
+        panic!("not a report");
+    };
+    assert!(r.entries.is_empty());
 }

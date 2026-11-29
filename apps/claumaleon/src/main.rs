@@ -4,6 +4,7 @@
 //! ships inside the app as `claumaleond`). Every other command is a client of the daemon's
 //! control socket, for people who prefer a terminal to the menu bar.
 
+mod agent;
 mod client;
 mod paths;
 mod run;
@@ -60,12 +61,78 @@ enum Command {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Hand Claude Code's compaction and advisor requests to Antigravity (`agy acp`), and
+    /// approve or refuse them; without a subcommand, the settings and the history.
+    Antigravity(AntigravityArgs),
     /// Token usage and estimated cost by provider, model, kind of task and chat.
     Usage {
         /// The period, in hours back from now.
         #[arg(long, default_value_t = 24)]
         hours: u64,
     },
+}
+
+#[derive(Args)]
+struct AntigravityArgs {
+    #[command(subcommand)]
+    command: Option<AntigravityCommand>,
+    /// Show the whole history, not the latest 20.
+    #[arg(long, global = true)]
+    all: bool,
+}
+
+#[derive(Subcommand)]
+enum AntigravityCommand {
+    /// Change what is handed over; options left out keep their value.
+    Set {
+        /// Hand compaction over: `on` or `off`.
+        #[arg(long, value_parser = ["on", "off"])]
+        compact: Option<String>,
+        /// Hand advisor consultations over: `on` or `off`.
+        #[arg(long, value_parser = ["on", "off"])]
+        advisor: Option<String>,
+        /// Run handed-over requests without asking: `on` or `off`.
+        #[arg(long, value_parser = ["on", "off"])]
+        auto_approve: Option<String>,
+        /// Sign in with the stored Gemini API key (`on`) or the Google account (`off`).
+        #[arg(long, value_parser = ["on", "off"])]
+        api_key: Option<String>,
+        /// The agent's model (see `probe`); `default` for the agent's own choice.
+        #[arg(long)]
+        model: Option<String>,
+        /// The thinking level (see `probe`); `default` for the agent's own choice.
+        #[arg(long)]
+        thinking: Option<String>,
+    },
+    /// Let a waiting request go to Antigravity.
+    Approve {
+        /// The entry's number.
+        id: u64,
+    },
+    /// Send a waiting request the usual way.
+    Reject {
+        /// The entry's number.
+        id: u64,
+    },
+    /// Print an entry's prompt preview and answer.
+    Show {
+        /// The entry's number.
+        id: u64,
+    },
+    /// Start the agent once to check it and list its models.
+    Probe,
+    /// Sign Antigravity in with a Google account in the browser (waits until it is done).
+    Login,
+    /// Sign Antigravity out (also Gemini.app and `agy`, which share the sign-in).
+    Logout,
+    /// Store (`set`, read from stdin) or delete (`delete`) the Gemini API key.
+    Key {
+        /// `set` or `delete`.
+        #[arg(value_parser = ["set", "delete"])]
+        action: String,
+    },
+    /// Forget the finished entries.
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -156,6 +223,7 @@ fn main() -> Result<()> {
             Command::Key(KeyCommand::Delete { id }) => client::delete_key(&paths, id).await,
             Command::Routes { routes } => client::set_routes(&paths, &routes).await,
             Command::Claude { state } => client::connect_claude(&paths, state == "on").await,
+            Command::Antigravity(a) => client::antigravity(&paths, a).await,
             Command::Usage { hours } => client::usage(&paths, hours).await,
         }
     })

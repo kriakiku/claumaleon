@@ -13,6 +13,7 @@
 mod ca;
 mod emulate;
 mod handler;
+mod offload;
 mod tap;
 
 use std::net::SocketAddr;
@@ -28,6 +29,7 @@ use hudsucker::rustls::pki_types::CertificateDer;
 use hudsucker::rustls::pki_types::pem::PemObject;
 
 pub use ca::{CA_NAME, CA_YEARS, CaMaterial};
+pub use offload::{NoOffload, OFFLOAD_TARGET, OffloadAnswer, OffloadJob, Offloader};
 pub use tap::UsageSink;
 
 /// The most leaf certificates kept in memory (there is one host, so one is enough to spare).
@@ -96,13 +98,15 @@ fn issuer(ca: &CaMaterial) -> Result<Issuer<'static, KeyPair>, ProxyError> {
 ///
 /// Keys are read from `secrets` per request, so a key change applies to the next request.
 /// Every inference request ends as one [`claumaleon_usage::Record`] on `usage` (more with
-/// advisor calls).
+/// advisor calls). Compactions and advisor consultations go to `offloader` when the
+/// configuration's `antigravity` section says so.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     ca: &CaMaterial,
     routing: Arc<Routing>,
     secrets: Arc<dyn SecretStore>,
     usage: UsageSink,
+    offloader: Arc<dyn Offloader>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ProxyError> {
     // The proxy's own requests (advisor emulation) go straight out, never through a proxy
@@ -118,7 +122,9 @@ pub async fn serve(
         .with_listener(listener)
         .with_ca(authority)
         .with_rustls_connector(aws_lc_rs::default_provider())
-        .with_http_handler(handler::Handler::new(routing, secrets, client, usage))
+        .with_http_handler(handler::Handler::new(
+            routing, secrets, client, usage, offloader,
+        ))
         .with_graceful_shutdown(shutdown)
         .build()
         .map_err(|e| ProxyError::Serve(e.to_string()))?;

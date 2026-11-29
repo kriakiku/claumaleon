@@ -15,6 +15,8 @@ The default target applies to every model; per-model routes (`claude-haiku-* →
 
 Every inference request is counted: tokens (input, output, cache writes and reads) by provider, model, kind of task (main chat, subagents, background calls, advisor) and chat, with an estimated cost at Anthropic's list prices (scaled by each provider's price percentage; for the subscription, what the API would have charged). *Settings… → Usage* shows it with charts; the menu shows today's total.
 
+Optionally, Claude Code's compaction and advisor consultations can go to Antigravity (Google's agent, through `agy acp`; Gemini.app bundles it and shares its sign-in). *Settings… → Antigravity* switches each on, picks the model and thinking level, and lists every request sent there with its prompt preview and answer. Each request waits for your approval in the menu (or a notification) unless **Approve automatically** is ticked; refused, expired or failed requests go the usual way. Sign in right there, with your Google account in the browser or with a Gemini API key; no terminal needed. Antigravity gets no file or terminal access. Note that Antigravity's terms do not cover third-party apps driving `agy` on a consumer Google plan; with a Gemini API key configured in agy this concern goes away.
+
 ## Install
 
 Download [Claumaleon.dmg](https://github.com/kriakiku/claumaleon/releases/latest/download/Claumaleon.dmg) from the latest release, open it, drag Claumaleon to Applications and launch it. On first launch it starts the proxy in the background (it shows up as `claumaleond` in System Settings → General → Login Items, and keeps running at login with the menu closed). In *Settings… → General* turn on **Route Claude Code through Claumaleon** and restart Claude Code.
@@ -41,6 +43,8 @@ claumaleon routes 'claude-haiku-*=subscription'
 claumaleon claude on                      # or off
 claumaleon status
 claumaleon usage --hours 24
+claumaleon antigravity set --compact on --advisor on --auto-approve off
+claumaleon antigravity                    # history; approve N / reject N
 ```
 
 ## Limits

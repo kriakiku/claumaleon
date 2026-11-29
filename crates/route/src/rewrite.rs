@@ -220,6 +220,55 @@ pub fn route(
     })
 }
 
+/// Rewrites a subscription request so the proxy runs its advisor (the request stays with
+/// Anthropic on the subscription's own credentials): the advisor tool becomes an ordinary
+/// tool as in [`AdvisorMode::Emulate`] and its beta is removed. `None` when the request has no
+/// advisor tool, so it can go on untouched. Errors as [`route`].
+pub fn emulate_advisor(
+    path_and_query: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Option<Routed>, RouteError> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(RouteError::TooLarge);
+    }
+    if headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(RouteError::Encoded);
+    }
+    let mut map: Map<String, Value> = serde_json::from_slice(body).map_err(|_| RouteError::Body)?;
+    let Some(spec) = advisor::emulate(&mut map) else {
+        return Ok(None);
+    };
+    let mut out = headers.clone();
+    for name in [
+        header::HOST,
+        header::CONTENT_LENGTH,
+        header::TRANSFER_ENCODING,
+        header::CONNECTION,
+        header::CONTENT_ENCODING,
+        header::PROXY_AUTHORIZATION,
+    ] {
+        out.remove(name);
+    }
+    filter_beta_header(&mut out, |t| t.starts_with(ADVISOR_BETA_PREFIX));
+    if !path_and_query.starts_with('/') {
+        return Err(RouteError::Uri);
+    }
+    let uri: Uri = format!("https://{ANTHROPIC_HOST}{path_and_query}")
+        .parse()
+        .map_err(|_| RouteError::Uri)?;
+    Ok(Some(Routed {
+        uri,
+        headers: out,
+        body: serde_json::to_vec(&map).map_err(|_| RouteError::Body)?,
+        advisor: Some(spec),
+    }))
+}
+
 fn filter_beta_header(headers: &mut HeaderMap, drop: impl Fn(&str) -> bool) {
     let name = HeaderName::from_static("anthropic-beta");
     if !headers.contains_key(&name) {
@@ -311,6 +360,45 @@ fn sanitize(body: &mut Map<String, Value>, provider: &Provider) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_subscription_advisor_is_emulated_on_its_own_credentials() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer sk-ant-oat01-x"),
+        );
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+        h.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("oauth-2025-04-20,advisor-tool-2026-03-01"),
+        );
+        let body = serde_json::json!({
+            "model": "claude-sonnet-5",
+            "tools": [{"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5"}],
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let r = emulate_advisor(
+            "/v1/messages?beta=true",
+            &h,
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.uri, "https://api.anthropic.com/v1/messages?beta=true");
+        assert_eq!(r.headers[header::AUTHORIZATION], "Bearer sk-ant-oat01-x");
+        assert!(r.headers.get(header::CONTENT_LENGTH).is_none());
+        assert_eq!(r.headers["anthropic-beta"], "oauth-2025-04-20");
+        assert_eq!(r.advisor.unwrap().model, "claude-opus-5-5");
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["tools"][0]["name"], "advisor");
+        assert!(v["tools"][0].get("type").is_none());
+
+        let plain = serde_json::json!({"model": "m", "messages": []});
+        let none = emulate_advisor("/v1/messages", &h, &serde_json::to_vec(&plain).unwrap());
+        assert!(none.unwrap().is_none());
+        assert!(emulate_advisor("/v1/messages", &h, b"[]").is_err());
+    }
     use crate::config::{ModelPattern, ProviderId, Route};
     use proptest::prelude::*;
     use serde_json::json;

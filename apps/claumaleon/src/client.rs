@@ -4,7 +4,8 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use anyhow::{Context, Result, bail};
 use claumaleon_control::{
-    ApiKey, MAX_RESPONSE_FRAME, Request, Response, Status, decode_response, encode_request,
+    AntigravityReport, ApiKey, MAX_RESPONSE_FRAME, OffloadState, Request, Response, Status,
+    decode_response, encode_request,
 };
 use claumaleon_route::{ModelPattern, Provider, ProviderId, Route, Target};
 use claumaleon_usage::{Group, Report, Row};
@@ -12,13 +13,22 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use zeroize::Zeroizing;
 
-use crate::ProviderArgs;
 use crate::paths::Paths;
+use crate::{AntigravityArgs, ProviderArgs};
 
 async fn call(paths: &Paths, request: &Request) -> Result<Status> {
     match exchange(paths, request).await? {
         Response::Ok(status) => Ok(status),
         Response::Usage(_) => bail!("the daemon answered with a usage report"),
+        Response::Antigravity(_) => bail!("the daemon answered with an antigravity report"),
+        Response::Err(f) => bail!("{}", f.message),
+    }
+}
+
+async fn antigravity_call(paths: &Paths, request: &Request) -> Result<AntigravityReport> {
+    match exchange(paths, request).await? {
+        Response::Antigravity(r) => Ok(*r),
+        Response::Ok(_) | Response::Usage(_) => bail!("the daemon answered something else"),
         Response::Err(f) => bail!("{}", f.message),
     }
 }
@@ -199,7 +209,7 @@ pub async fn usage(paths: &Paths, hours: u64) -> Result<()> {
     let since_ms = u64::try_from(now)?.saturating_sub(hours.saturating_mul(3_600_000));
     let report = match exchange(paths, &Request::Usage { since_ms }).await? {
         Response::Usage(r) => r,
-        Response::Ok(_) => bail!("the daemon answered with a status"),
+        Response::Ok(_) | Response::Antigravity(_) => bail!("the daemon answered something else"),
         Response::Err(f) => bail!("{}", f.message),
     };
     print_usage(&report, hours);
@@ -251,6 +261,183 @@ fn print_usage(r: &Report, hours: u64) {
             row(name, &s.row);
         }
     }
+}
+
+fn on(b: bool) -> &'static str {
+    if b { "on" } else { "off" }
+}
+
+fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
+    let a = &s.antigravity;
+    println!(
+        "compact: {}  advisor: {}  auto-approve: {}",
+        on(a.compact),
+        on(a.advisor),
+        on(a.auto_approve)
+    );
+    println!(
+        "sign-in: {}{}",
+        if a.api_key {
+            "Gemini API key"
+        } else {
+            "Google account"
+        },
+        if s.gemini_key {
+            " (a Gemini API key is stored)"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "model:   {}  thinking: {}",
+        a.model.as_deref().unwrap_or("agent default"),
+        a.thought_level.as_deref().unwrap_or("agent default")
+    );
+    if let Some(g) = &r.agent {
+        match &g.error {
+            Some(e) => println!("agent:   {e}"),
+            None if g.signing_in => println!("agent:   signing in (finish it in the browser)"),
+            None if g.signed_in == Some(false) => {
+                println!("agent:   not signed in (claumaleon antigravity login)")
+            }
+            None => println!(
+                "agent:   agy {} ({}), {} models",
+                g.version.as_deref().unwrap_or("?"),
+                g.plan.as_deref().unwrap_or("unknown plan"),
+                g.models.len()
+            ),
+        }
+        if all {
+            let values = |cs: &[claumaleon_control::AgentChoice]| {
+                cs.iter()
+                    .map(|c| c.value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            println!("models:  {}", values(&g.models));
+            println!("levels:  {}", values(&g.thought_levels));
+        }
+    }
+    if r.entries.is_empty() {
+        println!("no requests handed over yet");
+        return;
+    }
+    println!("history (newest first):");
+    for e in r.entries.iter().take(if all { usize::MAX } else { 20 }) {
+        let state = format!("{:?}", e.state).to_lowercase();
+        let project = e.project.as_deref().unwrap_or("-");
+        let project = project.rsplit('/').next().unwrap_or(project);
+        println!(
+            "  #{:<4} {:<8} {:<9} {:<20} {:>8} in {:>8} out {:>6.1}s  {}",
+            e.id,
+            format!("{:?}", e.kind).to_lowercase(),
+            state,
+            project,
+            tokens(e.tokens.input),
+            tokens(e.tokens.output),
+            e.duration_ms as f64 / 1000.0,
+            e.error.as_deref().unwrap_or_default(),
+        );
+    }
+    let waiting: Vec<_> = r
+        .entries
+        .iter()
+        .filter(|e| e.state == OffloadState::Pending)
+        .map(|e| e.id)
+        .collect();
+    if !waiting.is_empty() {
+        println!("\nwaiting: {waiting:?}; claumaleon antigravity approve ID (or reject ID)");
+    }
+}
+
+fn switch_flag(v: Option<String>, current: bool) -> bool {
+    v.map_or(current, |v| v == "on")
+}
+
+/// Empty means the agent's default.
+fn choice(v: Option<String>, current: Option<String>) -> Option<String> {
+    match v {
+        Some(v) if v.is_empty() || v == "default" => None,
+        Some(v) => Some(v),
+        None => current,
+    }
+}
+
+pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
+    use crate::AntigravityCommand as C;
+    let report = match args.command {
+        None => antigravity_call(paths, &Request::Antigravity).await?,
+        Some(C::Set {
+            compact,
+            advisor,
+            auto_approve,
+            api_key,
+            model,
+            thinking,
+        }) => {
+            let a = call(paths, &Request::Status).await?.antigravity;
+            let settings = claumaleon_route::Antigravity {
+                compact: switch_flag(compact, a.compact),
+                advisor: switch_flag(advisor, a.advisor),
+                auto_approve: switch_flag(auto_approve, a.auto_approve),
+                api_key: switch_flag(api_key, a.api_key),
+                model: choice(model, a.model),
+                thought_level: choice(thinking, a.thought_level),
+            };
+            call(paths, &Request::SetAntigravity { settings }).await?;
+            antigravity_call(paths, &Request::Antigravity).await?
+        }
+        Some(C::Approve { id }) => {
+            antigravity_call(paths, &Request::DecideOffload { id, approve: true }).await?
+        }
+        Some(C::Reject { id }) => {
+            antigravity_call(paths, &Request::DecideOffload { id, approve: false }).await?
+        }
+        Some(C::Probe) => antigravity_call(paths, &Request::ProbeAntigravity).await?,
+        Some(C::Login) => {
+            antigravity_call(paths, &Request::SignInAntigravity).await?;
+            eprintln!("finish the sign-in in your browser…");
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let r = antigravity_call(paths, &Request::Antigravity).await?;
+                if !r.agent.as_ref().is_some_and(|a| a.signing_in) {
+                    break r;
+                }
+            }
+        }
+        Some(C::Logout) => antigravity_call(paths, &Request::SignOutAntigravity).await?,
+        Some(C::Key { action }) => {
+            if action == "set" {
+                let key = read_key()?;
+                call(paths, &Request::SetGeminiKey { key }).await?;
+            } else {
+                call(paths, &Request::DeleteGeminiKey).await?;
+            }
+            antigravity_call(paths, &Request::Antigravity).await?
+        }
+        Some(C::Clear) => antigravity_call(paths, &Request::ClearOffloads).await?,
+        Some(C::Show { id }) => {
+            let r = antigravity_call(paths, &Request::Antigravity).await?;
+            let e = r
+                .entries
+                .iter()
+                .find(|e| e.id == id)
+                .context("no such entry")?;
+            println!(
+                "--- prompt ({} bytes) ---\n{}",
+                e.prompt_bytes, e.prompt_preview
+            );
+            println!(
+                "--- answer ({} bytes) ---\n{}",
+                e.answer_bytes,
+                e.answer.as_deref().unwrap_or("(none)")
+            );
+            return Ok(());
+        }
+    };
+    let status = call(paths, &Request::Status).await?;
+    print_antigravity(&status, &report, args.all);
+    Ok(())
 }
 
 #[cfg(test)]

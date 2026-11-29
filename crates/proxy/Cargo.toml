@@ -10,6 +10,7 @@ publish.workspace = true
 claumaleon-route.workspace = true
 claumaleon-secrets.workspace = true
 claumaleon-usage.workspace = true
+async-trait.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 hudsucker.workspace = true

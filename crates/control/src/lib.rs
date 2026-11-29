@@ -13,16 +13,27 @@
 //! {"v":1,"op":"delete_key","id":"relay"}
 //! {"v":1,"op":"connect_claude","enabled":true}
 //! {"v":1,"op":"usage","since_ms":1764000000000}
+//! {"v":1,"op":"set_antigravity","settings":{"compact":true,"advisor":false,"auto_approve":false}}
+//! {"v":1,"op":"antigravity"}
+//! {"v":1,"op":"decide_offload","id":7,"approve":true}
+//! {"v":1,"op":"probe_antigravity"}
+//! {"v":1,"op":"clear_offloads"}
+//! {"v":1,"op":"sign_in_antigravity"}
+//! {"v":1,"op":"sign_out_antigravity"}
+//! {"v":1,"op":"set_gemini_key","key":"…"}
+//! {"v":1,"op":"delete_gemini_key"}
 //! ```
 //!
 //! Every response is `{"v":1,"ok":true,"status":{…}}`, `{"v":1,"ok":true,"usage":{…}}` (the
-//! answer to `usage`) or `{"v":1,"ok":false,"error":{"code":"…","message":"…"}}`. Frames are at most [`MAX_FRAME`]
+//! answer to `usage`), `{"v":1,"ok":true,"antigravity":{…}}` (the answer to `antigravity`,
+//! `decide_offload`, `probe_antigravity`, `clear_offloads`, `sign_in_antigravity` and
+//! `sign_out_antigravity`) or `{"v":1,"ok":false,"error":{"code":"…","message":"…"}}`. Frames are at most [`MAX_FRAME`]
 //! bytes. Keys only ever travel towards the daemon; no response carries one.
 
 use std::fmt;
 
-use claumaleon_route::{Provider, ProviderId, Route, Target};
-use claumaleon_usage::Report;
+use claumaleon_route::{Antigravity, Provider, ProviderId, Route, Target};
+use claumaleon_usage::{Report, TaskKind, Tokens};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -151,6 +162,168 @@ pub enum Request {
         /// The period's start.
         since_ms: u64,
     },
+    /// Replaces what is handed to Antigravity.
+    SetAntigravity {
+        /// The new settings.
+        settings: Antigravity,
+    },
+    /// The history of handed-over requests and what is known about the agent. Read-only;
+    /// answered with [`Response::Antigravity`].
+    Antigravity,
+    /// Approves or refuses a request waiting for the user; answered with
+    /// [`Response::Antigravity`]. Deciding one that no longer waits changes nothing.
+    DecideOffload {
+        /// The entry's id.
+        id: u64,
+        /// Run it (`true`) or send it the usual way.
+        approve: bool,
+    },
+    /// Starts the agent once to learn its version, plan and models; answered with
+    /// [`Response::Antigravity`].
+    ProbeAntigravity,
+    /// Forgets the finished entries of the history; answered with [`Response::Antigravity`].
+    ClearOffloads,
+    /// Starts Antigravity's browser sign-in with a Google account and answers at once with
+    /// [`Response::Antigravity`]; [`AgentState::signing_in`] holds until it ends.
+    SignInAntigravity,
+    /// Signs Antigravity out (its credentials are shared with Gemini.app and `agy`); answered
+    /// with [`Response::Antigravity`].
+    SignOutAntigravity,
+    /// Stores the Gemini API key Antigravity uses when `api_key` is set.
+    SetGeminiKey {
+        /// The key.
+        key: ApiKey,
+    },
+    /// Deletes the stored Gemini API key.
+    DeleteGeminiKey,
+}
+
+/// Where a handed-over request is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OffloadState {
+    /// Waiting for the user's approval.
+    Pending,
+    /// The agent is working on it.
+    Running,
+    /// Answered by the agent.
+    Done,
+    /// Refused by the user: sent the usual way.
+    Rejected,
+    /// Not approved in time: sent the usual way.
+    Expired,
+    /// The agent failed: sent the usual way.
+    Failed,
+}
+
+/// Who let a request run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Approval {
+    /// The user, for this request.
+    User,
+    /// The auto-approve setting.
+    Auto,
+}
+
+/// One request handed (or about to be handed) to Antigravity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OffloadEntry {
+    /// Its id, increasing.
+    pub id: u64,
+    /// When it arrived, milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    /// [`TaskKind::Compact`] or [`TaskKind::Advisor`].
+    pub kind: TaskKind,
+    /// Claude Code's session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The project the system prompt names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The model Claude Code asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The prompt's size in bytes.
+    pub prompt_bytes: u64,
+    /// The prompt's beginning and end.
+    pub prompt_preview: String,
+    /// Where it is.
+    pub state: OffloadState,
+    /// Who let it run, once it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
+    /// The agent's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    /// The answer's size in bytes.
+    #[serde(default)]
+    pub answer_bytes: u64,
+    /// The answer, cut at a bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// The agent's token counts.
+    #[serde(default)]
+    pub tokens: Tokens,
+    /// How long it waited for approval, in milliseconds.
+    #[serde(default)]
+    pub waited_ms: u64,
+    /// How long the agent worked, in milliseconds.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A value an agent option can take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChoice {
+    /// The value.
+    pub value: String,
+    /// Its name for people.
+    pub name: String,
+}
+
+/// What the last start of the agent showed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentState {
+    /// When it was checked, milliseconds since the Unix epoch.
+    pub checked_ms: u64,
+    /// The agent's executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Its version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The account's plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// The models it offers.
+    #[serde(default)]
+    pub models: Vec<AgentChoice>,
+    /// The thinking levels it offers.
+    #[serde(default)]
+    pub thought_levels: Vec<AgentChoice>,
+    /// Whether it is signed in; unknown until checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_in: Option<bool>,
+    /// A browser sign-in is under way.
+    #[serde(default)]
+    pub signing_in: bool,
+    /// Why it could not be started or used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The answer to the Antigravity requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityReport {
+    /// Handed-over requests, newest first.
+    pub entries: Vec<OffloadEntry>,
+    /// The agent, once it was started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentState>,
 }
 
 /// A provider as clients see it: its configuration and whether it has a key, never the key.
@@ -183,6 +356,15 @@ pub struct Status {
     /// The daemon's version; the app restarts a daemon older than itself after an update.
     #[serde(default)]
     pub version: String,
+    /// What is handed to Antigravity.
+    #[serde(default)]
+    pub antigravity: Box<Antigravity>,
+    /// Whether a Gemini API key for Antigravity is stored.
+    #[serde(default)]
+    pub gemini_key: bool,
+    /// Handed-over requests waiting for the user's approval.
+    #[serde(default)]
+    pub offloads_pending: u32,
 }
 
 /// How Claude Code's user settings relate to the proxy.
@@ -237,6 +419,8 @@ pub enum Response {
     Ok(Status),
     /// The usage report a [`Request::Usage`] asked for.
     Usage(Box<Report>),
+    /// The Antigravity history and agent.
+    Antigravity(Box<AntigravityReport>),
     /// Refused.
     Err(Failure),
 }
@@ -266,6 +450,8 @@ struct ResponseFrame {
     status: Option<Status>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     usage: Option<Box<Report>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity: Option<Box<AntigravityReport>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<Failure>,
 }
@@ -309,10 +495,17 @@ pub fn encode_request(request: &Request) -> Vec<u8> {
 pub fn decode_response(line: &[u8]) -> Result<Response, ControlError> {
     check_version(line, MAX_RESPONSE_FRAME)?;
     let frame: ResponseFrame = serde_json::from_slice(line).map_err(|_| ControlError::Malformed)?;
-    match (frame.ok, frame.status, frame.usage, frame.error) {
-        (true, Some(status), None, None) => Ok(Response::Ok(status)),
-        (true, None, Some(usage), None) => Ok(Response::Usage(usage)),
-        (false, None, None, Some(failure)) => Ok(Response::Err(failure)),
+    match (
+        frame.ok,
+        frame.status,
+        frame.usage,
+        frame.antigravity,
+        frame.error,
+    ) {
+        (true, Some(status), None, None, None) => Ok(Response::Ok(status)),
+        (true, None, Some(usage), None, None) => Ok(Response::Usage(usage)),
+        (true, None, None, Some(a), None) => Ok(Response::Antigravity(a)),
+        (false, None, None, None, Some(failure)) => Ok(Response::Err(failure)),
         _ => Err(ControlError::Malformed),
     }
 }
@@ -325,6 +518,7 @@ pub fn encode_response(response: &Response) -> Vec<u8> {
             ok: true,
             status: Some(s.clone()),
             usage: None,
+            antigravity: None,
             error: None,
         },
         Response::Usage(u) => ResponseFrame {
@@ -332,6 +526,15 @@ pub fn encode_response(response: &Response) -> Vec<u8> {
             ok: true,
             status: None,
             usage: Some(u.clone()),
+            antigravity: None,
+            error: None,
+        },
+        Response::Antigravity(a) => ResponseFrame {
+            v: VERSION,
+            ok: true,
+            status: None,
+            usage: None,
+            antigravity: Some(a.clone()),
             error: None,
         },
         Response::Err(f) => ResponseFrame {
@@ -339,6 +542,7 @@ pub fn encode_response(response: &Response) -> Vec<u8> {
             ok: false,
             status: None,
             usage: None,
+            antigravity: None,
             error: Some(f.clone()),
         },
     };
@@ -392,6 +596,26 @@ mod tests {
             Request::DeleteKey { id: id("relay") },
             Request::ConnectClaude { enabled: true },
             Request::Usage { since_ms: 1 },
+            Request::SetAntigravity {
+                settings: Antigravity {
+                    compact: true,
+                    model: Some("gemini-4-neon".into()),
+                    ..Antigravity::default()
+                },
+            },
+            Request::Antigravity,
+            Request::DecideOffload {
+                id: 7,
+                approve: true,
+            },
+            Request::ProbeAntigravity,
+            Request::ClearOffloads,
+            Request::SignInAntigravity,
+            Request::SignOutAntigravity,
+            Request::SetGeminiKey {
+                key: ApiKey::new("AIza-test".into()).unwrap(),
+            },
+            Request::DeleteGeminiKey,
         ]
     }
 
@@ -439,6 +663,9 @@ mod tests {
             proxy_url: "http://127.0.0.1:8789".into(),
             ca_cert: "/tmp/ca.pem".into(),
             version: "0.1.0".into(),
+            antigravity: Box::default(),
+            gemini_key: true,
+            offloads_pending: 2,
             claude: ClaudeLink {
                 connected: false,
                 conflicts: vec!["ANTHROPIC_BASE_URL".into()],
@@ -451,6 +678,28 @@ mod tests {
             Response::Usage(Box::new(Report {
                 since_ms: 5,
                 ..Report::default()
+            })),
+            Response::Antigravity(Box::new(AntigravityReport {
+                entries: vec![OffloadEntry {
+                    id: 1,
+                    at_ms: 2,
+                    kind: TaskKind::Compact,
+                    session: Some("s".into()),
+                    project: None,
+                    model: Some("claude-sonnet-5".into()),
+                    prompt_bytes: 10,
+                    prompt_preview: "Summarize".into(),
+                    state: OffloadState::Done,
+                    approval: Some(Approval::Auto),
+                    agent_model: Some("gemini-4-neon".into()),
+                    answer_bytes: 3,
+                    answer: Some("ok.".into()),
+                    tokens: Tokens::default(),
+                    waited_ms: 0,
+                    duration_ms: 5,
+                    error: None,
+                }],
+                agent: Some(AgentState::default()),
             })),
         ] {
             let line = encode_response(&r);

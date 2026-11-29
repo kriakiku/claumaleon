@@ -193,6 +193,7 @@ enum Fmt {
         case "main": "Main chat"
         case "subagent": "Subagents"
         case "utility": "Background"
+        case "compact": "Compaction"
         case "advisor": "Advisor"
         default: k
         }
@@ -202,13 +203,20 @@ enum Fmt {
         switch k {
         case "main": "The chat's own agent loop"
         case "subagent": "Task, Explore, Plan and other subagents"
-        case "utility": "Requests without tools: titles, summaries, compaction, suggestions"
-        case "advisor": "Advisor consultations the proxy ran for a provider"
+        case "utility": "Requests without tools: titles, summaries, suggestions"
+        case "compact": "Claude Code compacting a long conversation"
+        case "advisor": "Advisor consultations the proxy ran (for a provider or by Antigravity)"
         default: ""
         }
     }
 
-    static func target(_ t: String) -> String { t == "subscription" ? "Subscription" : t }
+    static func target(_ t: String) -> String {
+        switch t {
+        case "subscription": "Subscription"
+        case "antigravity": "Antigravity"
+        default: t
+        }
+    }
 
     /// The last path component of a working directory.
     static func project(_ p: String?) -> String? {

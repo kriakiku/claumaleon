@@ -14,6 +14,10 @@ pub struct Paths {
     pub ca_cert: PathBuf,
     /// The usage log, one JSON line per inference request.
     pub usage: PathBuf,
+    /// The history of requests handed to Antigravity.
+    pub antigravity: PathBuf,
+    /// The empty directory Antigravity works in.
+    pub antigravity_workspace: PathBuf,
     /// The control socket.
     pub socket: PathBuf,
     /// The daemon's log when it runs under launchd.
@@ -34,6 +38,8 @@ impl Paths {
             ca_cert: dir.join("ca.pem"),
             socket: dir.join("control.sock"),
             usage: dir.join("usage.jsonl"),
+            antigravity: dir.join("antigravity.json"),
+            antigravity_workspace: dir.join("antigravity-workspace"),
             log: home.join("Library/Logs/claumaleon.log"),
             claude_settings: home.join(".claude/settings.json"),
             dir,

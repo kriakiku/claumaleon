@@ -5,13 +5,15 @@
 
 use std::sync::{Arc, Mutex};
 
-use claumaleon_proxy::{CaMaterial, Routing, provider_key_name, serve};
+use claumaleon_proxy::{
+    CaMaterial, NoOffload, OffloadAnswer, OffloadJob, Offloader, Routing, provider_key_name, serve,
+};
 use claumaleon_route::message::MessageBuilder;
 use claumaleon_route::sse::Decoder;
 use claumaleon_route::{Config, ProviderId};
 use claumaleon_secrets::{Secret, SecretStore};
 use claumaleon_secrets_memory::MemoryStore;
-use claumaleon_usage::{Record, TaskKind};
+use claumaleon_usage::{Record, TaskKind, Tokens};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -91,9 +93,19 @@ async fn setup(default: &str) -> Setup {
 }
 
 async fn setup_with(default: &str, provider_extra: &str, respond: Responder) -> Setup {
+    setup_full(default, "", provider_extra, respond, Arc::new(NoOffload)).await
+}
+
+async fn setup_full(
+    default: &str,
+    top: &str,
+    provider_extra: &str,
+    respond: Responder,
+    offloader: Arc<dyn Offloader>,
+) -> Setup {
     let (port, seen) = fake_provider(respond).await;
     let config = Config::parse(&format!(
-        "default = \"{default}\"\n\
+        "default = \"{default}\"\n{top}\n\
          [providers.relay]\nurl = \"http://127.0.0.1:{port}/base\"\nauth = \"bearer\"\n\
          {provider_extra}"
     ))
@@ -108,7 +120,7 @@ async fn setup_with(default: &str, provider_extra: &str, respond: Responder) -> 
     let store: Arc<dyn SecretStore> = secrets.clone();
     let ca2 = ca.clone();
     tokio::spawn(async move {
-        serve(listener, &ca2, routing, store, usage_tx, async {
+        serve(listener, &ca2, routing, store, usage_tx, offloader, async {
             let _ = stopped.await;
         })
         .await
@@ -347,4 +359,190 @@ async fn emulates_the_advisor() {
     assert_eq!(main.tokens.input, 130);
     assert_eq!(main.tokens.output, 17);
     assert_eq!(main.project.as_deref(), Some("/work/app"));
+}
+
+/// An offloader that answers (or declines) at once and keeps the jobs it got.
+struct FakeOffloader {
+    answer: Option<&'static str>,
+    jobs: Mutex<Vec<OffloadJob>>,
+}
+
+#[async_trait::async_trait]
+impl Offloader for FakeOffloader {
+    async fn offload(&self, job: OffloadJob) -> Option<OffloadAnswer> {
+        self.jobs.lock().unwrap().push(job);
+        self.answer.map(|text| OffloadAnswer {
+            text: text.to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            tokens: Tokens {
+                input: 900,
+                output: 60,
+                ..Tokens::default()
+            },
+        })
+    }
+}
+
+fn fake(answer: Option<&'static str>) -> Arc<FakeOffloader> {
+    Arc::new(FakeOffloader {
+        answer,
+        jobs: Mutex::default(),
+    })
+}
+
+fn compact_request(client: &reqwest::Client, stream: bool) -> reqwest::RequestBuilder {
+    let body = serde_json::json!({
+        "model": "claude-sonnet-5",
+        "stream": stream,
+        "system": "You are a helpful AI assistant tasked with summarizing conversations.",
+        "tools": [{"name": "Bash"}],
+        "messages": [
+            {"role": "user", "content": "build the parser"},
+            {"role": "assistant", "content": "Built it."},
+            {"role": "user", "content": "Your task is to create a detailed summary of the conversation so far."},
+        ],
+    });
+    client
+        .post("https://api.anthropic.com/v1/messages?beta=true")
+        .header("authorization", "Bearer sk-ant-oat01-test")
+        .header("content-type", "application/json")
+        .body(body.to_string())
+}
+
+#[tokio::test]
+async fn hands_compaction_to_antigravity() {
+    let off = fake(Some("<summary>Parser built.</summary>"));
+    let mut s = setup_full(
+        "relay",
+        "[antigravity]\ncompact = true",
+        "",
+        plain,
+        off.clone(),
+    )
+    .await;
+    put_key(&s).await;
+
+    let res = compact_request(&s.client, true).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "text/event-stream");
+    let wire = res.bytes().await.unwrap();
+    let mut events = Vec::new();
+    let mut d = Decoder::new();
+    d.push(&wire, &mut events).unwrap();
+    d.finish(&mut events).unwrap();
+    let mut m = MessageBuilder::new();
+    for e in &events {
+        m.apply(&serde_json::from_str(&e.data).unwrap()).unwrap();
+    }
+    assert_eq!(
+        m.content(),
+        vec![serde_json::json!({"type": "text", "text": "<summary>Parser built.</summary>"})]
+    );
+    assert_eq!(m.model(), Some("claude-sonnet-5"));
+
+    let res = compact_request(&s.client, false).send().await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+    assert_eq!(v["content"][0]["text"], "<summary>Parser built.</summary>");
+    assert_eq!(v["stop_reason"], "end_turn");
+
+    assert!(
+        s.seen.lock().unwrap().is_empty(),
+        "the provider got nothing"
+    );
+    let jobs = off.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].kind, TaskKind::Compact);
+    assert_eq!(jobs[0].model.as_deref(), Some("claude-sonnet-5"));
+    assert!(jobs[0].prompt.contains("build the parser"));
+    let record = s.usage.recv().await.unwrap();
+    assert_eq!(record.target, "antigravity");
+    assert_eq!(record.model, "gemini-4-neon");
+    assert_eq!(record.kind, TaskKind::Compact);
+    assert_eq!(record.tokens.output, 60);
+}
+
+#[tokio::test]
+async fn a_declined_compaction_goes_the_usual_way() {
+    let off = fake(None);
+    let mut s = setup_full(
+        "relay",
+        "[antigravity]\ncompact = true",
+        "",
+        plain,
+        off.clone(),
+    )
+    .await;
+    put_key(&s).await;
+    let res = compact_request(&s.client, true).send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), SSE);
+    assert_eq!(off.jobs.lock().unwrap().len(), 1);
+    assert_eq!(s.seen.lock().unwrap().len(), 1);
+    let record = s.usage.recv().await.unwrap();
+    assert_eq!(record.target, "relay");
+    assert_eq!(record.kind, TaskKind::Compact);
+}
+
+#[tokio::test]
+async fn compaction_stays_when_not_handed_over() {
+    let off = fake(Some("never"));
+    let s = setup_full("relay", "", "", plain, off.clone()).await;
+    put_key(&s).await;
+    let res = compact_request(&s.client, true).send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), SSE);
+    assert!(off.jobs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn antigravity_answers_the_emulated_advisor() {
+    let off = fake(Some("Split the parser first."));
+    let mut s = setup_full(
+        "relay",
+        "[antigravity]\nadvisor = true",
+        "advisor = \"emulate\"\n",
+        advising,
+        off.clone(),
+    )
+    .await;
+    put_key(&s).await;
+    let body = serde_json::json!({
+        "model": "claude-sonnet-5",
+        "stream": true,
+        "tools": [{"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5"}, {"name": "Bash"}],
+        "messages": [{"role": "user", "content": "build it"}],
+    });
+    let res = s
+        .client
+        .post("https://api.anthropic.com/v1/messages")
+        .header("authorization", "Bearer sk-ant-oat01-test")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let wire = res.bytes().await.unwrap();
+    let mut events = Vec::new();
+    let mut d = Decoder::new();
+    d.push(&wire, &mut events).unwrap();
+    d.finish(&mut events).unwrap();
+    let mut m = MessageBuilder::new();
+    for e in &events {
+        m.apply(&serde_json::from_str(&e.data).unwrap()).unwrap();
+    }
+    assert_eq!(
+        m.content()[2],
+        serde_json::json!({"type": "advisor_tool_result", "tool_use_id": "toolu_7",
+                           "content": {"type": "advisor_result", "text": "Split the parser first."}})
+    );
+    let seen = s.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "turn and continuation, no advisor request");
+    let jobs = off.jobs.lock().unwrap().clone();
+    assert_eq!(jobs[0].kind, TaskKind::Advisor);
+    assert_eq!(jobs[0].model.as_deref(), Some("claude-opus-5-5"));
+    assert!(jobs[0].prompt.contains("Asking."));
+    let advice = s.usage.recv().await.unwrap();
+    assert_eq!(
+        (advice.target.as_str(), advice.kind),
+        ("antigravity", TaskKind::Advisor)
+    );
+    let main = s.usage.recv().await.unwrap();
+    assert_eq!(main.target, "relay");
 }

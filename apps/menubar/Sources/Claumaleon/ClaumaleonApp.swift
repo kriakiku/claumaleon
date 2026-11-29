@@ -13,7 +13,11 @@ struct ClaumaleonApp: App {
             MenuView()
                 .environment(state)
         } label: {
-            MenuBarIcon(onProvider: state.active != AppState.subscription, running: state.running)
+            MenuBarIcon(
+                onProvider: state.active != AppState.subscription,
+                running: state.running,
+                waiting: state.offloadsPending > 0
+            )
         }
         .menuBarExtraStyle(.window)
 
@@ -46,6 +50,7 @@ struct MenuView: View {
             }
 
             if state.running {
+                PendingOffloads()
                 Text("Send inference to").font(.caption).foregroundStyle(.secondary)
                 TargetRow(
                     title: "Subscription",
@@ -71,6 +76,12 @@ struct MenuView: View {
                         .foregroundStyle(.secondary)
                 }
                 UsageSummaryLine()
+                if let a = state.status?.antigravity, a.on {
+                    Text("Antigravity: \([a.compact ? "compaction" : nil, a.advisor ? "advisor" : nil].compactMap { $0 }.joined(separator: " and "))"
+                        + (a.autoApprove ? ", approved automatically" : ", asks first"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Divider()
                 ClaudeToggle(compact: true)
             } else {
@@ -94,7 +105,10 @@ struct MenuView: View {
         }
         .padding(12)
         .frame(width: 300)
-        .task { await state.refresh() }
+        .task {
+            await state.refresh()
+            if state.status?.antigravity?.on == true { await state.loadAntigravity() }
+        }
     }
 
     private func host(of url: String) -> String {
@@ -103,10 +117,12 @@ struct MenuView: View {
 }
 
 /// The chameleon in the menu bar (a template image, so macOS tints it for light and dark bars).
-/// Dimmed while the proxy is not answering; a dot marks inference going to a provider.
+/// Dimmed while the proxy is not answering; a dot marks inference going to a provider, and an
+/// orange mark a request waiting for approval.
 struct MenuBarIcon: View {
     let onProvider: Bool
     let running: Bool
+    var waiting = false
 
     /// Contents/Resources/ClaumaleonTemplate{,@2x,@3x}.png; nil in `swift run` builds without a
     /// bundle.
@@ -121,9 +137,33 @@ struct MenuBarIcon: View {
         let base: NSImage = Self.image
             ?? NSImage(systemSymbolName: "lizard.fill", accessibilityDescription: nil)
             ?? NSImage()
-        Image(nsImage: onProvider ? Self.badged(base) : base)
-            .opacity(running ? 1 : 0.45)
-            .accessibilityLabel(onProvider ? "Claumaleon, routed to a provider" : "Claumaleon")
+        if waiting {
+            Image(nsImage: Self.waitingImage(base))
+                .accessibilityLabel("Claumaleon, a request waits for approval")
+        } else {
+            Image(nsImage: onProvider ? Self.badged(base) : base)
+                .opacity(running ? 1 : 0.45)
+                .accessibilityLabel(onProvider ? "Claumaleon, routed to a provider" : "Claumaleon")
+        }
+    }
+
+    /// The icon with an orange dot (not a template, so the colour shows).
+    private static func waitingImage(_ base: NSImage) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let out = NSImage(size: size, flipped: false) { rect in
+            let tinted = base.copy() as? NSImage ?? base
+            tinted.isTemplate = false
+            NSGraphicsContext.current?.saveGraphicsState()
+            tinted.draw(in: rect)
+            NSColor.labelColor.set()
+            rect.fill(using: .sourceAtop)
+            NSGraphicsContext.current?.restoreGraphicsState()
+            NSColor.systemOrange.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 11.5, y: 11.5, width: 6.5, height: 6.5)).fill()
+            return true
+        }
+        out.isTemplate = false
+        return out
     }
 
     /// The icon with a small dot in the top left corner, still a template.

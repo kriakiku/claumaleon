@@ -10,16 +10,17 @@ pub mod advisor;
 mod beta;
 mod config;
 pub mod message;
+pub mod offload;
 mod rewrite;
 pub mod sse;
 
 pub use beta::{filter_betas, is_claude_code_beta};
 pub use config::{
-    AdvisorMode, AuthScheme, Config, ConfigError, MAX_CONFIG_BYTES, MAX_LIST, MAX_MODEL_RENAMES,
-    MAX_PRICE_PERCENT, MAX_PROVIDER_ID, MAX_PROVIDERS, MAX_ROUTES, MAX_TEXT, ModelPattern,
-    Provider, ProviderId, Route, Target,
+    AdvisorMode, Antigravity, AuthScheme, Config, ConfigError, MAX_CONFIG_BYTES, MAX_LIST,
+    MAX_MODEL_RENAMES, MAX_PRICE_PERCENT, MAX_PROVIDER_ID, MAX_PROVIDERS, MAX_ROUTES, MAX_TEXT,
+    ModelPattern, Provider, ProviderId, Route, Target,
 };
 pub use rewrite::{
-    ANTHROPIC_HOST, Credential, MAX_BODY_BYTES, RouteError, Routed, credential, is_inference,
-    request_model, resolve, route, strip_client_betas,
+    ANTHROPIC_HOST, Credential, MAX_BODY_BYTES, RouteError, Routed, credential, emulate_advisor,
+    is_inference, request_model, resolve, route, strip_client_betas,
 };

@@ -11,6 +11,7 @@
 - Advisor emulation for providers that cannot run Anthropic's advisor tool.
 - Token and cost accounting per provider, model, kind of task and chat; Usage tab and menu summary.
 - CI, tag-driven releases on GitHub, updates through Sparkle.
+- Compaction and advisor consultations handed to Antigravity (`agy acp`), with approval, auto-approve and a history in the app.
 
 ## Stage 2: models
 

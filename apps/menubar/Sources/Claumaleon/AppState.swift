@@ -7,6 +7,7 @@ import AppKit
 import Foundation
 import Observation
 import ServiceManagement
+import UserNotifications
 
 @MainActor
 @Observable
@@ -27,6 +28,11 @@ final class AppState {
     private(set) var today: UsageRow?
     /// Whether the daemon was restarted once because it was older than the app.
     private var restartedForVersion = false
+    /// The Antigravity history and agent, once loaded.
+    private(set) var antigravity: AntigravityReport?
+    /// Waiting requests already announced in a notification.
+    private var announced = Set<Int64>()
+    private var watching = false
 
     /// The app's version; nil in `swift run` builds without a bundle.
     static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -39,11 +45,15 @@ final class AppState {
     var routes: [RouteRule] { status?.routes ?? [] }
     var running: Bool { status != nil }
     var claudeConnected: Bool { status?.claude.connected ?? false }
+    /// Handed-over requests waiting for the user.
+    var offloadsPending: Int { status?.offloadsPending ?? 0 }
 
     // MARK: Lifecycle
 
     /// First launch: registers the daemon. Later launches: reads the state.
     func bootstrap() async {
+        Notifier.shared.setUp()
+        watchAntigravity()
         readServiceStatus()
         if agentStatus == .notRegistered || agentStatus == .notFound {
             await startProxy()
@@ -155,6 +165,94 @@ final class AppState {
         return await Task.detached { try? client.usage(sinceMs: sinceMs) }.value
     }
 
+    // MARK: Antigravity
+
+    /// While anything is handed to Antigravity, follows the queue every 2 seconds so waiting
+    /// requests show in the menu (and a notification) before they expire.
+    private func watchAntigravity() {
+        guard !watching else { return }
+        watching = true
+        Task { @MainActor in
+            while true {
+                try? await Task.sleep(for: .seconds(2))
+                guard status?.antigravity?.on == true else { continue }
+                let client = self.client
+                guard let fresh = await Task.detached(operation: { try? client.call(.status) }).value
+                else { continue }
+                let before = status?.offloadsPending ?? 0
+                status = fresh
+                let running = antigravity?.entries.contains { $0.pending || $0.state == "running" } ?? false
+                if (fresh.offloadsPending ?? 0) > 0 || before > 0 || running {
+                    await loadAntigravity()
+                }
+            }
+        }
+    }
+
+    func loadAntigravity() async {
+        await antigravityCall(.antigravity)
+    }
+
+    func setAntigravity(_ settings: AntigravitySettings) async {
+        await perform(.setAntigravity(settings))
+    }
+
+    func probeAntigravity() async {
+        await antigravityCall(.probeAntigravity, timeout: 60)
+    }
+
+    func signInAntigravity() async {
+        await antigravityCall(.signInAntigravity)
+    }
+
+    func signOutAntigravity() async {
+        await antigravityCall(.signOutAntigravity, timeout: 60)
+    }
+
+    /// Stores the Gemini API key in the daemon's Keychain; the app keeps no copy.
+    func saveGeminiKey(_ key: String) async -> Bool {
+        await perform(.setGeminiKey(key))
+    }
+
+    func deleteGeminiKey() async {
+        await perform(.deleteGeminiKey)
+    }
+
+    func clearOffloads() async {
+        await antigravityCall(.clearOffloads)
+    }
+
+    func decide(_ id: Int64, approve: Bool) async {
+        await antigravityCall(.decideOffload(id: id, approve: approve))
+        Notifier.shared.withdraw(id)
+        await perform(.status, quiet: true)
+    }
+
+    private func antigravityCall(_ request: ControlRequest, timeout: Int = 5) async {
+        let client = self.client
+        let result = await Task.detached { () -> Result<AntigravityReport, Error> in
+            Result { try client.antigravity(request, timeout: timeout) }
+        }.value
+        switch result {
+        case .success(let report):
+            antigravity = report
+            announce(report)
+        case .failure(let failure):
+            if case ControlError.refused = failure { error = failure.localizedDescription }
+        }
+    }
+
+    /// Posts a notification for each newly waiting request.
+    private func announce(_ report: AntigravityReport) {
+        let pending = report.entries.filter(\.pending)
+        for entry in pending where !announced.contains(entry.id) {
+            Notifier.shared.ask(entry)
+        }
+        let ids = Set(pending.map(\.id))
+        for gone in announced.subtracting(ids) { Notifier.shared.withdraw(gone) }
+        announced = ids
+    }
+
     func switchTo(_ target: String) async {
         await perform(.switchTo(target))
     }
@@ -212,6 +310,72 @@ final class AppState {
                 }
             }
             return false
+        }
+    }
+}
+
+/// Notifications asking to approve a handed-over request, with the answers as actions.
+/// Only in a bundled app: the notification center needs a bundle identifier.
+final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    static let shared = Notifier()
+    private static let category = "offload"
+    private static let approve = "approve"
+    private static let reject = "reject"
+
+    private var center: UNUserNotificationCenter? {
+        Bundle.main.bundleIdentifier == nil ? nil : UNUserNotificationCenter.current()
+    }
+
+    func setUp() {
+        guard let center else { return }
+        center.delegate = self
+        center.setNotificationCategories([
+            UNNotificationCategory(
+                identifier: Self.category,
+                actions: [
+                    UNNotificationAction(identifier: Self.approve, title: "Send to Antigravity"),
+                    UNNotificationAction(identifier: Self.reject, title: "Usual way"),
+                ],
+                intentIdentifiers: []
+            ),
+        ])
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    func ask(_ entry: OffloadEntry) {
+        guard let center else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "\(Fmt.kind(entry.kind)): send to Antigravity?"
+        content.body = [Fmt.project(entry.project), Fmt.bytes(entry.promptBytes)]
+            .compactMap { $0 }.joined(separator: " · ")
+            + ". Without an answer it goes the usual way in 2 minutes."
+        content.categoryIdentifier = Self.category
+        content.userInfo = ["id": entry.id]
+        content.sound = .default
+        center.add(UNNotificationRequest(identifier: "offload-\(entry.id)", content: content, trigger: nil))
+    }
+
+    func withdraw(_ id: Int64) {
+        center?.removeDeliveredNotifications(withIdentifiers: ["offload-\(id)"])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        guard let id = response.notification.request.content.userInfo["id"] as? Int64 else { return }
+        let action = response.actionIdentifier
+        switch action {
+        case Self.approve: await AppState.shared.decide(id, approve: true)
+        case Self.reject: await AppState.shared.decide(id, approve: false)
+        default: await MainActor.run { NSApp.activate(ignoringOtherApps: true) }
         }
     }
 }
