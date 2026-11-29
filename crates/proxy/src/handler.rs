@@ -100,10 +100,11 @@ impl Handler {
         &self,
         bytes: &[u8],
         info: &RequestInfo,
+        project_files: bool,
         at_ms: u64,
         started: Instant,
     ) -> Option<Response<Body>> {
-        let prompt = compact_prompt(bytes).ok()?;
+        let prompt = compact_prompt(bytes, project_files && info.project.is_some()).ok()?;
         let job = OffloadJob {
             kind: TaskKind::Compact,
             session: info.session.clone(),
@@ -192,7 +193,15 @@ impl Handler {
         if accounted
             && info.kind == TaskKind::Compact
             && config.antigravity.compact
-            && let Some(res) = self.compact(&bytes, &info, at_ms, started).await
+            && let Some(res) = self
+                .compact(
+                    &bytes,
+                    &info,
+                    config.antigravity.project_files,
+                    at_ms,
+                    started,
+                )
+                .await
         {
             return Ok(res.into());
         }

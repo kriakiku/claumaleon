@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,17 +61,22 @@ pub struct AgentAnswer {
     pub model: String,
     /// Token counts.
     pub tokens: Tokens,
+    /// How many tool calls (file reads, searches) it made.
+    pub tool_calls: u32,
 }
 
 /// Runs the agent (`agy acp` in claumaleon; a fake in tests).
 #[async_trait::async_trait]
 pub trait Agent: Send + Sync {
     /// Runs `prompt` with the task's model and thinking level, signed in as `settings` say.
-    /// The model may be a `…-latest` alias for the agent to resolve. Errors are for people.
+    /// The model may be a `…-latest` alias for the agent to resolve. With `project`, the
+    /// agent works in that directory and may read (only read) its files; else in an empty
+    /// one. Errors are for people.
     async fn run(
         &self,
         prompt: &str,
         task: &TaskModel,
+        project: Option<&Path>,
         settings: &Antigravity,
     ) -> Result<AgentAnswer, String>;
     /// Starts the agent once, signed in as `settings` say, to see what it offers.
@@ -140,6 +145,21 @@ fn preview(prompt: &str) -> String {
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The project directory the agent may read: an existing absolute directory other than `/`
+/// and the home directory itself (a chat started there would open every file of the user).
+fn project_dir(project: &str) -> Option<PathBuf> {
+    let path = Path::new(project);
+    if !path.is_absolute() || !path.is_dir() {
+        return None;
+    }
+    let path = path.canonicalize().ok()?;
+    let home = std::env::var_os("HOME").and_then(|h| Path::new(&h).canonicalize().ok());
+    if path.parent().is_none() || Some(&path) == home.as_ref() {
+        return None;
+    }
+    Some(path)
 }
 
 fn wants(settings: &Antigravity, kind: TaskKind) -> bool {
@@ -352,6 +372,8 @@ impl Offloads {
             },
             approval: auto.then_some(Approval::Auto),
             agent_model: None,
+            files: None,
+            tool_calls: 0,
             answer_bytes: 0,
             answer: None,
             tokens: Tokens::default(),
@@ -408,9 +430,19 @@ impl Offloader for Offloads {
             TaskKind::Advisor => settings.advisor_task(),
             _ => settings.compact_task(),
         };
+        let project = settings
+            .project_files
+            .then(|| job.project.as_deref().and_then(project_dir))
+            .flatten();
+        if let Some(dir) = &project {
+            let dir = dir.to_string_lossy().into_owned();
+            self.update(id, |e| e.files = Some(dir));
+        }
         let run = tokio::time::timeout(
             RUN_TIMEOUT,
-            self.inner.agent.run(&job.prompt, &task, &settings),
+            self.inner
+                .agent
+                .run(&job.prompt, &task, project.as_deref(), &settings),
         );
         let outcome = match run.await {
             Ok(Ok(a)) if !a.text.trim().is_empty() => Ok(a),
@@ -431,6 +463,7 @@ impl Offloader for Offloads {
                     e.answer_bytes = answer.text.len() as u64;
                     e.answer = Some(cut(&answer.text, ANSWER_KEPT).to_owned());
                     e.tokens = answer.tokens;
+                    e.tool_calls = answer.tool_calls;
                 });
                 Some(OffloadAnswer {
                     text: answer.text,
@@ -467,6 +500,7 @@ mod tests {
             &self,
             prompt: &str,
             task: &TaskModel,
+            project: Option<&Path>,
             _: &Antigravity,
         ) -> Result<AgentAnswer, String> {
             tokio::time::sleep(self.delay).await;
@@ -474,6 +508,7 @@ mod tests {
             self.answer.map_err(str::to_owned).map(|t| AgentAnswer {
                 text: t.to_owned(),
                 model: format!("{}-{}", task.model, task.thought_level),
+                tool_calls: u32::from(project.is_some()),
                 tokens: Tokens {
                     input: 10,
                     output: 2,
@@ -545,6 +580,44 @@ mod tests {
             "advisor is off"
         );
         assert_eq!(o.report().entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn project_files_are_offered_only_when_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().to_string_lossy().into_owned();
+        let with = |project: &str| OffloadJob {
+            project: Some(project.to_owned()),
+            ..job(TaskKind::Compact)
+        };
+
+        let o = offloads("compact = true\nauto_approve = true", Ok("Summary."));
+        o.offload(with(&project)).await.unwrap();
+        let e = &o.report().entries[0];
+        assert_eq!(
+            (e.files.as_deref(), e.tool_calls),
+            (None, 0),
+            "off by default"
+        );
+
+        let o = offloads(
+            "compact = true\nauto_approve = true\nproject_files = true",
+            Ok("Summary."),
+        );
+        o.offload(with(&project)).await.unwrap();
+        let e = &o.report().entries[0];
+        let canonical = dir.path().canonicalize().unwrap();
+        assert_eq!(e.files.as_deref(), canonical.to_str());
+        assert_eq!(e.tool_calls, 1);
+
+        for bad in ["relative/dir", "/", "/no/such/dir"] {
+            o.offload(with(bad)).await.unwrap();
+            assert_eq!(o.report().entries[0].files, None, "{bad}");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            o.offload(with(&home.to_string_lossy())).await.unwrap();
+            assert_eq!(o.report().entries[0].files, None, "the home directory");
+        }
     }
 
     #[tokio::test]

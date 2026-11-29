@@ -97,6 +97,9 @@ enum AntigravityCommand {
         /// Sign in with the stored Gemini API key (`on`) or the Google account (`off`).
         #[arg(long, value_parser = ["on", "off"])]
         api_key: Option<String>,
+        /// Let Antigravity read (only read) the project's files: `on` or `off`.
+        #[arg(long, value_parser = ["on", "off"])]
+        project_files: Option<String>,
         /// The model for compaction (see `probe --all`), or a `…-latest` alias such as
         /// `gemini-neon-latest`; `default` for gemini-neon-latest.
         #[arg(long)]

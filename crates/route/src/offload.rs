@@ -25,11 +25,22 @@ pub const MAX_ADVISOR_TRANSCRIPT_BYTES: usize = 400 * 1024;
 const COMPACT_PREAMBLE: &str = "You are compacting the conversation of an AI coding agent \
 (Claude Code) so that it can continue its work in a fresh context. Its transcript follows. The \
 last user message of the transcript holds the exact instructions for the summary: follow them \
-and answer with the summary only, in the format they ask for, in the language they use. Do not \
-use any tools and do not read or change files: everything you need is in the transcript.";
+and answer with the summary only, in the format they ask for, in the language they use.";
+
+const COMPACT_NO_TOOLS: &str = "Do not use any tools and do not read or change files: everything \
+you need is in the transcript.";
+
+const COMPACT_FILES: &str = "Your working directory is the project's checkout. Everything you \
+need should be in the transcript; read a file there only when the transcript leaves something \
+the summary needs unclear. Never change files or run commands: that is refused.";
 
 const NO_TOOLS: &str = "Do not use any tools and do not read or change files: answer from the \
 transcript alone.";
+
+const ADVISOR_FILES: &str = "Your working directory is the project's checkout: read its files \
+(decision records, docs, the code the executor works on) when they help you check the \
+executor's plan against the project's rules. Only read: never change files or run commands, \
+that is refused.";
 
 /// Whether a Messages request (parsed) is Claude Code compacting its conversation: its last
 /// message is the user's and carries [`COMPACT_MARKER`].
@@ -61,20 +72,30 @@ fn object(body: &[u8]) -> Result<Map<String, Value>, RouteError> {
 }
 
 /// The prompt that has the agent write the compaction summary of `body`.
-pub fn compact_prompt(body: &[u8]) -> Result<String, RouteError> {
+pub fn compact_prompt(body: &[u8], files: bool) -> Result<String, RouteError> {
     let map = object(body)?;
+    let tools = if files {
+        COMPACT_FILES
+    } else {
+        COMPACT_NO_TOOLS
+    };
     Ok(format!(
-        "{COMPACT_PREAMBLE}\n\n{}",
+        "{COMPACT_PREAMBLE} {tools}\n\n{}",
         transcript(&map, &[], MAX_COMPACT_TRANSCRIPT_BYTES)
     ))
 }
 
 /// The prompt that has the agent advise the executor of `body`, whose current turn so far is
 /// `in_progress`.
-pub fn advisor_prompt(body: &[u8], in_progress: &[Value]) -> Result<String, RouteError> {
+pub fn advisor_prompt(
+    body: &[u8],
+    in_progress: &[Value],
+    files: bool,
+) -> Result<String, RouteError> {
     let map = object(body)?;
+    let tools = if files { ADVISOR_FILES } else { NO_TOOLS };
     Ok(format!(
-        "{ADVISOR_SYSTEM} {NO_TOOLS}\n\n{}\n\nGive the executor your advice now.",
+        "{ADVISOR_SYSTEM} {tools}\n\n{}\n\nGive the executor your advice now.",
         transcript(&map, in_progress, MAX_ADVISOR_TRANSCRIPT_BYTES)
     ))
 }
@@ -178,19 +199,24 @@ mod tests {
     #[test]
     fn the_compact_prompt_keeps_the_instructions_last() {
         let body = serde_json::to_vec(&compact_request()).unwrap();
-        let p = compact_prompt(&body).unwrap();
-        assert!(p.starts_with(COMPACT_PREAMBLE));
+        let p = compact_prompt(&body, false).unwrap();
+        assert!(p.starts_with(COMPACT_PREAMBLE) && p.contains(COMPACT_NO_TOOLS));
+        let with_files = compact_prompt(&body, true).unwrap();
+        assert!(with_files.contains(COMPACT_FILES) && !with_files.contains(COMPACT_NO_TOOLS));
         assert!(p.contains("build the parser"));
         let instructions = p.find(COMPACT_MARKER).unwrap();
         assert!(instructions > p.find("Built it.").unwrap());
-        assert!(compact_prompt(b"[]").is_err());
+        assert!(compact_prompt(b"[]", false).is_err());
     }
 
     #[test]
     fn the_advisor_prompt_carries_the_turn_so_far() {
         let body = serde_json::to_vec(&compact_request()).unwrap();
-        let p = advisor_prompt(&body, &[json!({"type": "text", "text": "halfway"})]).unwrap();
-        assert!(p.starts_with(ADVISOR_SYSTEM));
+        let p =
+            advisor_prompt(&body, &[json!({"type": "text", "text": "halfway"})], false).unwrap();
+        assert!(p.starts_with(ADVISOR_SYSTEM) && p.contains(NO_TOOLS));
+        let with_files = advisor_prompt(&body, &[], true).unwrap();
+        assert!(with_files.contains(ADVISOR_FILES) && !with_files.contains(NO_TOOLS));
         assert!(p.contains("halfway"));
         assert!(p.ends_with("Give the executor your advice now."));
     }

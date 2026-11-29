@@ -256,6 +256,12 @@ pub struct OffloadEntry {
     /// The agent's model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_model: Option<String>,
+    /// The project directory the agent could read, when project files were allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
+    /// How many tool calls (file reads, searches) the agent made.
+    #[serde(default)]
+    pub tool_calls: u32,
     /// The answer's size in bytes.
     #[serde(default)]
     pub answer_bytes: u64,
@@ -696,6 +702,8 @@ mod tests {
                     state: OffloadState::Done,
                     approval: Some(Approval::Auto),
                     agent_model: Some("gemini-4-neon".into()),
+                    files: Some("/Users/me/proj".into()),
+                    tool_calls: 2,
                     answer_bytes: 3,
                     answer: Some("ok.".into()),
                     tokens: Tokens::default(),

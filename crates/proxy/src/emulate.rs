@@ -588,7 +588,8 @@ impl Emulation {
         tx: Option<&mpsc::Sender<Bytes>>,
         turn: &mut Turn,
     ) -> Result<Option<Advice>, Stop> {
-        let Ok(prompt) = advisor_prompt(body, in_progress) else {
+        let files = self.config.antigravity.project_files && self.pending.info.project.is_some();
+        let Ok(prompt) = advisor_prompt(body, in_progress, files) else {
             return Ok(None);
         };
         let at_ms = now_ms();

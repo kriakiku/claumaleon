@@ -5,8 +5,10 @@
 //! It does exactly what handing a task to an agent needs: start, open a session, set its
 //! options, send one text prompt and collect the agent's text. The client offers the agent no
 //! file system and no terminal, and answers every permission request with the agent's own
-//! "reject" option, so the agent can only think and write. Lines and the collected answer are
-//! bounded.
+//! "reject" option. What the agent may do without asking (Antigravity reads files in the
+//! session's working directory) is its own; the answer counts the tool calls it made and
+//! those that changed something, so the caller can refuse such an answer. Lines and the
+//! collected answer are bounded.
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -205,6 +207,30 @@ pub struct Answer {
     pub usage: Usage,
     /// How many permission requests (tool calls) were denied.
     pub denied: u32,
+    /// How many tool calls the agent started.
+    pub tool_calls: u32,
+    /// How many tool calls that change things (kinds `edit`, `delete`, `move`, `execute`)
+    /// completed: none should, as every permission is denied.
+    pub changed: u32,
+    /// Where in `text` the last tool call started: what the agent wrote before it is
+    /// narration ("let me read …"), not the answer.
+    pub after_tools: usize,
+}
+
+/// Tool call kinds that change files or run commands.
+pub const CHANGING_KINDS: &[&str] = &["edit", "delete", "move", "execute"];
+
+impl Answer {
+    /// The answer proper: the text after the last tool call, or all of it when that part is
+    /// empty.
+    pub fn final_text(&self) -> &str {
+        let tail = self.text.get(self.after_tools..).unwrap_or("");
+        if tail.trim().is_empty() {
+            &self.text
+        } else {
+            tail
+        }
+    }
 }
 
 /// A client talking to one agent over `reader` (its output) and `writer` (its input).
@@ -437,8 +463,21 @@ fn collect(answer: &mut Answer, params: &Value) -> Result<(), AcpError> {
     let Some(update) = params.get("update") else {
         return Ok(());
     };
-    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
-        return Ok(());
+    let kind = update.get("kind").and_then(Value::as_str).unwrap_or("");
+    let changing = CHANGING_KINDS.contains(&kind);
+    match update.get("sessionUpdate").and_then(Value::as_str) {
+        Some("agent_message_chunk") => {}
+        Some(t @ ("tool_call" | "tool_call_update")) => {
+            if t == "tool_call" {
+                answer.tool_calls += 1;
+                answer.after_tools = answer.text.len();
+            }
+            if changing && update.get("status").and_then(Value::as_str) == Some("completed") {
+                answer.changed += 1;
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
     }
     let content = update.get("content");
     if content.and_then(|c| c.get("type")).and_then(Value::as_str) != Some("text") {

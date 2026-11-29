@@ -66,6 +66,11 @@ async fn agent(stream: DuplexStream, permission_kind: &'static str) -> Vec<Value
                 let reply: Value =
                     serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
                 seen.push(reply);
+                let update = |u: Value| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s-1", "update": u}});
+                send(&mut write, update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Let me read it. "}}))).await;
+                send(&mut write, update(json!({"sessionUpdate": "tool_call", "toolCallId": "c2", "kind": "read", "status": "in_progress"}))).await;
+                send(&mut write, update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c2", "kind": "read", "status": "completed"}))).await;
+                send(&mut write, update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "kind": "execute", "status": "failed"}))).await;
                 for chunk in ["Sum", "mary."] {
                     send(&mut write, json!({"jsonrpc": "2.0", "method": "session/update", "params": {
                         "sessionId": "s-1",
@@ -128,7 +133,9 @@ async fn a_prompt_collects_text_and_denies_tools() {
     assert_eq!(session.plan.as_deref(), Some("Google AI Pro"));
     assert_eq!(session.current("model"), Some("gemini-4-neon"));
     assert_eq!(session.options[0].choices[1].value, "gemini-3.8-flash");
-    assert_eq!(answer.text, "Summary.");
+    assert_eq!(answer.text, "Let me read it. Summary.");
+    assert_eq!(answer.final_text(), "Summary.");
+    assert_eq!((answer.tool_calls, answer.changed), (1, 0));
     assert_eq!(answer.stop_reason, "end_turn");
     assert_eq!(answer.denied, 1);
     assert!(
@@ -197,6 +204,38 @@ async fn overlong_lines_are_refused() {
     assert_eq!(c.initialize().await.unwrap_err(), AcpError::TooLarge);
     drop(c);
     let _ = writer.await;
+}
+
+#[test]
+fn changes_are_counted_and_narration_dropped() {
+    let mut a = Answer::default();
+    let up = |u: Value| json!({"update": u});
+    collect(
+        &mut a,
+        &up(json!({"sessionUpdate": "tool_call", "kind": "edit", "status": "pending"})),
+    )
+    .unwrap();
+    collect(
+        &mut a,
+        &up(json!({"sessionUpdate": "tool_call_update", "kind": "edit", "status": "completed"})),
+    )
+    .unwrap();
+    collect(
+        &mut a,
+        &up(json!({"sessionUpdate": "tool_call_update", "kind": "read", "status": "completed"})),
+    )
+    .unwrap();
+    assert_eq!((a.tool_calls, a.changed), (1, 1));
+    collect(&mut a, &up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done."}}))).unwrap();
+    assert_eq!(a.final_text(), "Done.");
+    let mut b = Answer {
+        text: "All of it.".into(),
+        after_tools: 10,
+        ..Answer::default()
+    };
+    assert_eq!(b.final_text(), "All of it.");
+    b.after_tools = 99;
+    assert_eq!(b.final_text(), "All of it.");
 }
 
 #[test]

@@ -10,6 +10,8 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
     var autoApprove = false
     /// Sign in with the stored Gemini API key instead of the Google account.
     var apiKey = false
+    /// Let the agent read (only read) the project's files.
+    var projectFiles = false
     /// Per task; nil: the default (`defaultCompact` / `defaultAdvisor`). A model may be a
     /// `…-latest` alias such as `claude-opus-latest`.
     var compactModel: String?
@@ -25,6 +27,7 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         case compact, advisor
         case autoApprove = "auto_approve"
         case apiKey = "api_key"
+        case projectFiles = "project_files"
         case compactModel = "compact_model"
         case compactThoughtLevel = "compact_thought_level"
         case advisorModel = "advisor_model"
@@ -39,6 +42,7 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         advisor = try c.decodeIfPresent(Bool.self, forKey: .advisor) ?? false
         autoApprove = try c.decodeIfPresent(Bool.self, forKey: .autoApprove) ?? false
         apiKey = try c.decodeIfPresent(Bool.self, forKey: .apiKey) ?? false
+        projectFiles = try c.decodeIfPresent(Bool.self, forKey: .projectFiles) ?? false
         compactModel = try c.decodeIfPresent(String.self, forKey: .compactModel)
         compactThoughtLevel = try c.decodeIfPresent(String.self, forKey: .compactThoughtLevel)
         advisorModel = try c.decodeIfPresent(String.self, forKey: .advisorModel)
@@ -48,6 +52,7 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
     var json: [String: Any] {
         var out: [String: Any] = [
             "compact": compact, "advisor": advisor, "auto_approve": autoApprove, "api_key": apiKey,
+            "project_files": projectFiles,
         ]
         if let compactModel { out["compact_model"] = compactModel }
         if let compactThoughtLevel { out["compact_thought_level"] = compactThoughtLevel }
@@ -94,6 +99,9 @@ struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
     /// `user` or `auto`.
     let approval: String?
     let agentModel: String?
+    /// The project directory the agent could read.
+    let files: String?
+    let toolCalls: Int
     let answerBytes: Int64
     let answer: String?
     let tokens: OffloadTokens?
@@ -102,7 +110,8 @@ struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
     let error: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, session, project, model, state, approval, answer, tokens, error
+        case id, kind, session, project, model, state, approval, answer, tokens, error, files
+        case toolCalls = "tool_calls"
         case atMs = "at_ms"
         case promptBytes = "prompt_bytes"
         case promptPreview = "prompt_preview"
@@ -125,6 +134,8 @@ struct OffloadEntry: Decodable, Hashable, Identifiable, Sendable {
         state = try c.decode(String.self, forKey: .state)
         approval = try c.decodeIfPresent(String.self, forKey: .approval)
         agentModel = try c.decodeIfPresent(String.self, forKey: .agentModel)
+        files = try c.decodeIfPresent(String.self, forKey: .files)
+        toolCalls = try c.decodeIfPresent(Int.self, forKey: .toolCalls) ?? 0
         answerBytes = try c.decodeIfPresent(Int64.self, forKey: .answerBytes) ?? 0
         answer = try c.decodeIfPresent(String.self, forKey: .answer)
         tokens = try c.decodeIfPresent(OffloadTokens.self, forKey: .tokens)
@@ -261,8 +272,13 @@ struct AntigravityTab: View {
                     .help("The advisor tool is answered by Antigravity; on the subscription the proxy emulates the tool for this")
                 Toggle("Approve automatically", isOn: binding(\.autoApprove))
                     .help("Without it, every request waits up to 2 minutes for your approval in the menu")
-                Text("Refused, expired and failed requests go the usual way. Antigravity runs without "
-                    + "file or terminal access and sees only the conversation text.")
+                Toggle("Let Antigravity read the project's files", isOn: binding(\.projectFiles))
+                    .help("The agent works in the chat's project directory and may read its files (decision records, docs, code) to check facts. Writing and commands are refused and sandboxed. More of the project reaches Google, and requests take longer.")
+                Text(settings.projectFiles
+                    ? "Refused, expired and failed requests go the usual way. Antigravity sees the "
+                        + "conversation and may read the project's files, never change them or run commands."
+                    : "Refused, expired and failed requests go the usual way. Antigravity runs without "
+                        + "file or terminal access and sees only the conversation text.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -455,6 +471,9 @@ struct OffloadDetail: View {
                     if let m = entry.model { row("Claude asked for", m) }
                     if let m = entry.agentModel { row("Answered by", m) }
                     if let p = entry.project { row("Project", p) }
+                    if entry.files != nil {
+                        row("Project files", entry.toolCalls == 0 ? "allowed, none read" : "\(entry.toolCalls) tool call(s)")
+                    }
                     if let s = entry.session { row("Session", s) }
                     if entry.waitedMs > 0 { row("Waited", Fmt.duration(entry.waitedMs)) }
                     if entry.durationMs > 0 { row("Worked", Fmt.duration(entry.durationMs)) }

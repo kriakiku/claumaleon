@@ -341,6 +341,9 @@ pub struct Antigravity {
     /// Sign the agent in with the stored Gemini API key instead of the Google account it is
     /// signed in with.
     pub api_key: bool,
+    /// Let the agent read the project's files (Claude Code's working directory) to check
+    /// facts the transcript leaves out; never to change them or run commands.
+    pub project_files: bool,
     /// The model for compaction (Antigravity's `model` session option, or a `…-latest`
     /// alias, see [`crate::models`]); [`DEFAULT_COMPACT`] when unset.
     #[serde(skip_serializing_if = "Option::is_none")]

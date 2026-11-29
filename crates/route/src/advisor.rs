@@ -30,6 +30,12 @@ pub const MAX_ADVISOR_CALLS: u32 = 4;
 pub const MAX_TRANSCRIPT_BYTES: usize = 400 * 1024;
 
 const MAX_SYSTEM_BYTES: usize = 48 * 1024;
+
+/// The most of Claude Code's memory (`CLAUDE.md`, auto memory, …) a transcript pins, in bytes.
+pub const MAX_MEMORY_BYTES: usize = 64 * 1024;
+
+const REMINDER_OPEN: &str = "<system-reminder>";
+const REMINDER_CLOSE: &str = "</system-reminder>";
 const MAX_TOOL_RESULT_BYTES: usize = 6 * 1024;
 const MAX_TOOL_INPUT_BYTES: usize = 3 * 1024;
 
@@ -445,8 +451,61 @@ fn render_message(m: &Value) -> String {
     format!("<{role}>\n{body}\n</{role}>\n")
 }
 
-/// The request as quoted text: system prompt, tool names, then as many of the latest messages
-/// (and `in_progress`, the turn so far) as fit in `max` bytes.
+/// `text` without its closed `<system-reminder>` spans, and those spans' contents.
+fn take_reminders(text: &str) -> (String, Vec<String>) {
+    let mut rest = String::new();
+    let mut found = Vec::new();
+    let mut s = text;
+    while let Some(start) = s.find(REMINDER_OPEN) {
+        let inner = &s[start + REMINDER_OPEN.len()..];
+        let Some(end) = inner.find(REMINDER_CLOSE) else {
+            break;
+        };
+        rest.push_str(&s[..start]);
+        found.push(inner[..end].trim().to_owned());
+        s = &inner[end + REMINDER_CLOSE.len()..];
+    }
+    rest.push_str(s);
+    (rest, found)
+}
+
+/// Claude Code's memory: the `<system-reminder>` blocks of the first user message, where it
+/// puts `CLAUDE.md` and the auto memory. Returns them and that message without them, so the
+/// memory survives when old messages are left out.
+fn take_memory(message: &Value) -> (Vec<String>, Value) {
+    let mut memory = Vec::new();
+    let mut message = message.clone();
+    match message.get_mut("content") {
+        Some(Value::String(s)) => {
+            let (rest, found) = take_reminders(s);
+            memory.extend(found);
+            *s = rest;
+        }
+        Some(Value::Array(blocks)) => {
+            blocks.retain_mut(|b| {
+                if type_of(b) != "text" {
+                    return true;
+                }
+                let Some(Value::String(text)) = b.get_mut("text") else {
+                    return true;
+                };
+                let (rest, found) = take_reminders(text);
+                if found.is_empty() {
+                    return true;
+                }
+                memory.extend(found);
+                *text = rest;
+                !text.trim().is_empty()
+            });
+        }
+        _ => {}
+    }
+    (memory, message)
+}
+
+/// The request as quoted text: system prompt, tool names, Claude Code's memory (pinned, up to
+/// [`MAX_MEMORY_BYTES`]), then as many of the latest messages (and `in_progress`, the turn so
+/// far) as fit in `max` bytes.
 pub(crate) fn transcript(map: &Map<String, Value>, in_progress: &[Value], max: usize) -> String {
     let mut head = String::from("<transcript>\n<system>\n");
     head.push_str(&truncate(&text_of(map.get("system")), MAX_SYSTEM_BYTES));
@@ -464,11 +523,28 @@ pub(crate) fn transcript(map: &Map<String, Value>, in_progress: &[Value], max: u
     }
     head.push_str("</tools>\n");
 
-    let mut messages: Vec<String> = map
+    let raw = map
         .get("messages")
         .and_then(Value::as_array)
-        .map(|ms| ms.iter().map(render_message).collect())
+        .map(Vec::as_slice)
         .unwrap_or_default();
+    let first_user = raw
+        .iter()
+        .position(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+    let mut messages = Vec::with_capacity(raw.len() + 1);
+    for (i, m) in raw.iter().enumerate() {
+        if Some(i) == first_user {
+            let (memory, rest) = take_memory(m);
+            if !memory.is_empty() {
+                head.push_str("<memory>\n");
+                head.push_str(&truncate(&memory.join("\n\n"), MAX_MEMORY_BYTES));
+                head.push_str("\n</memory>\n");
+            }
+            messages.push(render_message(&rest));
+        } else {
+            messages.push(render_message(m));
+        }
+    }
     if !in_progress.is_empty() {
         messages.push(render_message(
             &json!({"role": "assistant", "content": in_progress}),
@@ -642,6 +718,37 @@ mod tests {
         assert!(t.contains("[tool result] Use channels."));
         assert!(t.contains("working") && t.contains("- Bash: Run a command\n"));
         assert!(!t.contains("zq-private"), "thinking is not shown");
+    }
+
+    #[test]
+    fn the_memory_is_pinned() {
+        let mut b = body();
+        let first = json!({"role": "user", "content": [
+            {"type": "text", "text": "<system-reminder>\n# claudeMd\nNo unwrap in libraries.\n</system-reminder>\n"},
+            {"type": "text", "text": "Fix the parser. <system-reminder>Today is Sunday.</system-reminder>"},
+        ]});
+        let ms = b["messages"].as_array_mut().unwrap();
+        ms.insert(0, first);
+        ms.insert(
+            1,
+            json!({"role": "assistant", "content": "x".repeat(50_000)}),
+        );
+        let map = b.clone();
+
+        let t = transcript(&map, &[], 1_000_000);
+        let memory = &t[t.find("<memory>").unwrap()..t.find("</memory>").unwrap()];
+        assert!(memory.contains("No unwrap in libraries.") && memory.contains("Today is Sunday."));
+        assert!(t.contains("<user>\nFix the parser. \n</user>"), "{t}");
+        assert_eq!(t.matches("No unwrap").count(), 1, "not repeated");
+
+        let t = transcript(&map, &[], 20_000);
+        assert!(t.contains("earlier messages left out") && !t.contains("Fix the parser"));
+        assert!(t.contains("No unwrap in libraries."), "the memory stays");
+
+        assert_eq!(
+            take_reminders("a<system-reminder>b</system-reminder>c<system-reminder>d"),
+            ("ac<system-reminder>d".to_owned(), vec!["b".to_owned()])
+        );
     }
 
     #[test]

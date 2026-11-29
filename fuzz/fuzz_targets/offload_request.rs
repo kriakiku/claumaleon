@@ -17,9 +17,12 @@ fuzz_target!(|body: &[u8]| {
         output: 2,
         cache_read: 0,
     };
-    for prompt in [compact_prompt(body), advisor_prompt(body, &[])]
-        .into_iter()
-        .flatten()
+    for prompt in [
+        compact_prompt(body, false),
+        advisor_prompt(body, &[], body.first() == Some(&b'{')),
+    ]
+    .into_iter()
+    .flatten()
     {
         let tail: String = prompt.chars().rev().take(64).collect();
         let _ = message("msg", "m", &tail, usage);

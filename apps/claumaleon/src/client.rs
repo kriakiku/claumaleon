@@ -300,6 +300,14 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
         };
         format!("{model}, thinking {}", task.thought_level)
     };
+    println!(
+        "files:   {}",
+        if a.project_files {
+            "the project's files may be read (never changed)"
+        } else {
+            "none; the transcript only"
+        }
+    );
     println!("compact: {}", shown(a.compact_task()));
     println!("advisor: {}", shown(a.advisor_task()));
     if let Some(g) = &r.agent {
@@ -388,6 +396,7 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
             advisor,
             auto_approve,
             api_key,
+            project_files,
             compact_model,
             compact_thinking,
             advisor_model,
@@ -399,6 +408,7 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 advisor: switch_flag(advisor, a.advisor),
                 auto_approve: switch_flag(auto_approve, a.auto_approve),
                 api_key: switch_flag(api_key, a.api_key),
+                project_files: switch_flag(project_files, a.project_files),
                 compact_model: choice(compact_model, a.compact_model),
                 compact_thought_level: choice(compact_thinking, a.compact_thought_level),
                 advisor_model: choice(advisor_model, a.advisor_model),
@@ -444,6 +454,12 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 .iter()
                 .find(|e| e.id == id)
                 .context("no such entry")?;
+            if let Some(model) = &e.agent_model {
+                println!("answered by {model}");
+            }
+            if let Some(dir) = &e.files {
+                println!("could read {dir}; {} tool call(s)", e.tool_calls);
+            }
             println!(
                 "--- prompt ({} bytes) ---\n{}",
                 e.prompt_bytes, e.prompt_preview
