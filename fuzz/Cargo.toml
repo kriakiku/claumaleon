@@ -58,6 +58,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "acp_command"
+path = "fuzz_targets/acp_command.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "offload_request"
 path = "fuzz_targets/offload_request.rs"
 test = false

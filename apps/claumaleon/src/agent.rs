@@ -1,4 +1,5 @@
-//! The Antigravity agent: `agy acp` started for each task, with no file system and no terminal.
+//! The Antigravity agent: `agy acp` started for each task, with no file system and no terminal;
+//! a task given Claude Code's tools also gets them as an MCP server ([`crate::bridge`]).
 
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -7,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use std::sync::Arc;
 
-use claumaleon_acp::{AUTH_REQUIRED, AcpError, Client, Session, Step, auth};
+use claumaleon_acp::{AUTH_REQUIRED, AcpError, Client, Permissions, Session, Step, auth};
 use claumaleon_control::{AgentChoice, AgentState};
-use claumaleon_daemon::{Agent, AgentAnswer, Progress, gemini_key_name};
+use claumaleon_daemon::{Access, Agent, AgentAnswer, Progress, gemini_key_name};
 use claumaleon_route::{Antigravity, TaskModel, models};
 use claumaleon_secrets::SecretStore;
 use claumaleon_usage::Tokens;
@@ -39,6 +40,11 @@ files inside your working directory and the directories you were given, and you 
 change anything. Do not try those calls again. Answer now, from the transcript and whatever \
 you could read, in the form the task asks for.";
 
+/// [`ANSWER_NOW`] for an agent that has Claude Code's tools.
+const ANSWER_NOW_WITH_TOOLS: &str = "Some of your tool calls were refused or failed. Do not try \
+those calls again. Answer now, from the transcript and what you could do, in the form the task \
+asks for, naming the files you changed.";
+
 /// The session mode that asks before every edit and command (which the client refuses).
 const SAFE_MODE: &str = "default";
 
@@ -46,6 +52,7 @@ const SAFE_MODE: &str = "default";
 /// directory (sandboxed, reading only) when project files are allowed.
 pub struct AgyAgent {
     workspace: PathBuf,
+    bridges: PathBuf,
     secrets: Arc<dyn SecretStore>,
 }
 
@@ -119,9 +126,14 @@ fn choices(session: &Session, id: &str) -> Vec<AgentChoice> {
 
 impl AgyAgent {
     /// An agent working in `workspace` (created, private, kept empty), reading the Gemini API
-    /// key from `secrets` when the settings ask for it.
-    pub fn new(workspace: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
-        Self { workspace, secrets }
+    /// key from `secrets` when the settings ask for it; the sockets of tasks given Claude
+    /// Code's tools go in `bridges` (created, private).
+    pub fn new(workspace: PathBuf, bridges: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            workspace,
+            bridges,
+            secrets,
+        }
     }
 
     /// The Gemini API key when `settings` sign in with it.
@@ -141,13 +153,16 @@ impl AgyAgent {
         Ok(Some(Zeroizing::new(key.to_owned())))
     }
 
-    /// Starts the agent, initializes it and signs it in with the key when there is one.
     /// Starts the agent for a task in `project` (else the empty workspace), sandboxed, with
-    /// `read_dirs` added to its workspace (it reads there without asking).
+    /// `read_dirs` added to its workspace (it reads there without asking), initializes it
+    /// and signs it in with the key when there is one. In a project it may run read-only
+    /// commands when the settings let it ([`Antigravity::read_commands`]), and it calls the
+    /// tools of the MCP server named by `mcp_tools` (a tool name prefix) when given.
     async fn connect(
         &self,
         project: Option<&Path>,
         read_dirs: &[PathBuf],
+        mcp_tools: Option<String>,
         settings: &Antigravity,
     ) -> Result<(Running, String), String> {
         let workspace = self.workspace()?;
@@ -164,6 +179,12 @@ impl AgyAgent {
             Some(Path::new(&cwd)),
             read_dirs,
         )?;
+        if project.is_some() && settings.read_commands() {
+            agent.client = agent.client.with_permissions(Permissions::ReadCommands);
+        }
+        if let Some(prefix) = mcp_tools {
+            agent.client = agent.client.with_mcp_tools(prefix);
+        }
         agent.client.initialize().await.map_err(|e| explain(&e))?;
         if key.is_some() {
             agent
@@ -205,6 +226,10 @@ impl AgyAgent {
             command.env_remove("GEMINI_API_KEY");
         }
         command.arg("acp");
+        // The user's global git config may include files the sandbox keeps the agent's
+        // commands from reading (an identity under ~/.config), and then every `git log`
+        // fails; reading needs none of it.
+        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
         if task_dir.is_some() {
             // Terminal restrictions on top of the denied permissions.
             command.arg("--sandbox");
@@ -235,13 +260,30 @@ impl AgyAgent {
         prompt: &str,
         task: &TaskModel,
         project: Option<&Path>,
-        read_dirs: &[PathBuf],
+        access: &Access,
         settings: &Antigravity,
         progress: Progress,
     ) -> Result<AgentAnswer, String> {
-        let (mut agent, cwd) = self.connect(project, read_dirs, settings).await?;
+        // Listening before agy starts; the socket goes when the task ends.
+        let bridge = access
+            .claude
+            .as_ref()
+            .map(|c| crate::bridge::listen(&self.bridges, c.tools.clone(), c.calls.clone()))
+            .transpose()?;
+        let (mut agent, cwd) = self
+            .connect(
+                project,
+                &access.read_dirs,
+                bridge.as_ref().map(|_| crate::bridge::tool_prefix()),
+                settings,
+            )
+            .await?;
         let c = &mut agent.client;
-        let session = c.new_session(&cwd).await.map_err(|e| explain(&e))?;
+        let servers: Vec<_> = bridge.iter().map(|b| b.server.clone()).collect();
+        let session = c
+            .new_session_with(&cwd, &servers)
+            .await
+            .map_err(|e| explain(&e))?;
         let offered = choices(&session, "model");
         let model = models::resolve(&task.model, offered.iter().map(|m| m.value.as_str()))
             .ok_or_else(|| format!("Antigravity offers no model for {}", task.model))?;
@@ -286,8 +328,13 @@ impl AgyAgent {
                     progress(all);
                 }
             };
+            let again = if bridge.is_some() {
+                ANSWER_NOW_WITH_TOOLS
+            } else {
+                ANSWER_NOW
+            };
             let more = c
-                .prompt_observed(&session.id, ANSWER_NOW, Some(&mut observe_more))
+                .prompt_observed(&session.id, again, Some(&mut observe_more))
                 .await
                 .map_err(|e| explain(&e))?;
             answer.and_then(more);
@@ -400,11 +447,11 @@ impl Agent for AgyAgent {
         prompt: &str,
         task: &TaskModel,
         project: Option<&Path>,
-        read_dirs: &[PathBuf],
+        access: &Access,
         settings: &Antigravity,
         progress: Progress,
     ) -> Result<AgentAnswer, String> {
-        self.answer(prompt, task, project, read_dirs, settings, progress)
+        self.answer(prompt, task, project, access, settings, progress)
             .await
     }
 

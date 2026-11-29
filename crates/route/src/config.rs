@@ -348,6 +348,13 @@ pub struct Antigravity {
     /// ([`crate::offload::Helper`]). Never asked about; an answer not in the expected format
     /// sends the request the usual way.
     pub utility: bool,
+    /// Claude Code's general-purpose subagents (they change files and run commands): the agent
+    /// reads with its own tools and changes files or runs commands only through Claude Code's
+    /// own tools ([`crate::offload::claude_tools`]), which Claude Code runs with its
+    /// permission rules, hooks and checkpoints. With the Explore models.
+    pub general: bool,
+    /// Give Explore and Plan subagents Claude Code's own tools too, the same way.
+    pub claude_tools: bool,
     /// Run handed-over requests without asking.
     pub auto_approve: bool,
     /// Sign the agent in with the stored Gemini API key instead of the Google account it is
@@ -366,6 +373,11 @@ pub struct Antigravity {
     /// unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_dirs: Option<bool>,
+    /// Whether the agent may run shell commands that only read (`git log`, `git diff`,
+    /// `grep`, `find`, …), sandboxed, whenever it reads files; on when unset. Commands that
+    /// write, or that ask to leave the sandbox, are always refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_commands: Option<bool>,
     /// The model compaction prefers (Antigravity's `model` session option, or a `…-latest`
     /// alias, see [`crate::models`]); [`DEFAULT_COMPACT`] when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -557,6 +569,11 @@ impl Antigravity {
     /// Whether `/tmp` and Claude Code's folders are read too ([`Self::claude_dirs`]).
     pub fn claude_dirs(&self) -> bool {
         self.claude_dirs.unwrap_or(true)
+    }
+
+    /// Whether read-only commands run ([`Self::read_commands`]).
+    pub fn read_commands(&self) -> bool {
+        self.read_commands.unwrap_or(true)
     }
 
     /// Every directory the agent may read besides the task's own, `home` being the user's
@@ -982,6 +999,13 @@ auth = "x-api-key"
         .unwrap();
         let a = &c.antigravity;
         assert!(a.claude_dirs());
+        assert!(a.read_commands());
+        let no = Config::parse("[antigravity]\nread_commands = false\n").unwrap();
+        assert!(!no.antigravity.read_commands());
+        assert_eq!(
+            Config::parse(&no.to_toml()).unwrap().antigravity,
+            no.antigravity
+        );
         let dirs = a.extra_read_dirs(Some("/Users/me"));
         assert_eq!(dirs[0], "/private/tmp");
         assert!(dirs.contains(&"/Users/me/.claude/projects".to_owned()));

@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use claumaleon_route::offload::{
-    AnswerFormat, AnswerUsage, compact_prompt, explore_prompt, helper_task, message,
-    message_events, message_rest_events, message_start_event, overloaded_event, read_only_agent,
+    AnswerFormat, AnswerUsage, CLAUDE_TOOLS_NOTE, ClaudeTool, GENERAL_AGENT, TOOL_ID_PREFIX,
+    ToolResult, claude_tools, compact_prompt, explore_prompt, general_prompt, helper_task,
+    is_general_start, message, message_events, message_rest_events, message_start_event,
+    overloaded_event, read_only_agent, tool_results,
 };
 use claumaleon_route::sse::Event;
 use claumaleon_route::{
@@ -19,6 +21,7 @@ use http_body_util::{BodyExt, Limited};
 use hudsucker::hyper::body::Bytes;
 use hudsucker::hyper::{Method, Request, Response, StatusCode, Version, header};
 use hudsucker::{Body, HttpContext, HttpHandler, RequestOrResponse};
+use serde_json::Value;
 
 use crate::emulate::{Emulation, PING_EVERY};
 use crate::offload::{OFFLOAD_TARGET, OffloadAnswer, OffloadJob, Offloader};
@@ -35,6 +38,10 @@ const LATE_CHANNEL: usize = 16;
 /// The report a read-only subagent gets when Antigravity fails after the response began.
 const EXPLORE_FAILED: &str = "This subagent ran on Antigravity (through claumaleon), which \
 did not finish the task. Nothing was found: do the search yourself or try again.";
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
 
 fn answer_usage(answer: &OffloadAnswer) -> AnswerUsage {
     AnswerUsage {
@@ -162,6 +169,8 @@ impl Handler {
     /// text as the whole response; `None` sends the request the usual way. An answer not ready
     /// within [`HEADERS_WITHIN`] is streamed late (see [`Handler::late`]), but for background
     /// requests, whose answer must be checked before anything is sent.
+    /// A subagent given Claude Code's `tools` may answer with calls of them: they go to
+    /// Claude Code as `tool_use`, and its next request goes on with [`Handler::resume`].
     #[allow(clippy::too_many_arguments)] // the task and the request it stands for
     async fn hand_over(
         &self,
@@ -169,6 +178,7 @@ impl Handler {
         agent: Option<&str>,
         format: Option<AnswerFormat>,
         prompt: String,
+        tools: Vec<ClaudeTool>,
         info: &RequestInfo,
         at_ms: u64,
         started: Instant,
@@ -182,9 +192,37 @@ impl Handler {
             workspace: info.workspace.clone(),
             model: info.model.clone(),
             prompt,
+            tools,
         };
         let offloader = self.offloader.clone();
-        let mut work = tokio::spawn(async move { offloader.offload(job).await });
+        let work = tokio::spawn(async move { offloader.offload(job).await });
+        self.respond(kind, info, work, at_ms, started).await
+    }
+
+    /// Goes on with the subagent whose calls of Claude Code's tools `results` answer; `None`
+    /// when none waits, and the request goes the usual way (the model there carries on).
+    async fn resume(
+        &self,
+        results: Vec<ToolResult>,
+        info: &RequestInfo,
+        at_ms: u64,
+        started: Instant,
+    ) -> Option<Response<Body>> {
+        let offloader = self.offloader.clone();
+        let work = tokio::spawn(async move { offloader.resume(results).await });
+        self.respond(TaskKind::Subagent, info, work, at_ms, started)
+            .await
+    }
+
+    /// The response for the answer `work` gives: at once, or late (see [`Handler::late`]).
+    async fn respond(
+        &self,
+        kind: TaskKind,
+        info: &RequestInfo,
+        mut work: tokio::task::JoinHandle<Option<OffloadAnswer>>,
+        at_ms: u64,
+        started: Instant,
+    ) -> Option<Response<Body>> {
         let answer = match tokio::time::timeout(HEADERS_WITHIN, &mut work).await {
             Ok(done) => done.ok()??,
             Err(_) if !info.stream || kind == TaskKind::Utility => work.await.ok()??,
@@ -196,12 +234,12 @@ impl Handler {
         let usage = answer_usage(&answer);
         let (body, content_type) = if info.stream {
             (
-                message_events(&id, model, &answer.text, usage),
+                message_events(&id, model, &answer.text, &answer.calls, usage),
                 "text/event-stream",
             )
         } else {
             (
-                message(&id, model, &answer.text, usage)
+                message(&id, model, &answer.text, &answer.calls, usage)
                     .to_string()
                     .into_bytes(),
                 "application/json",
@@ -286,10 +324,10 @@ impl Handler {
             let end = match outcome {
                 Some(answer) => {
                     this.account(kind, &info, &answer, at_ms, started);
-                    message_rest_events(&answer.text, answer_usage(&answer))
+                    message_rest_events(&answer.text, &answer.calls, answer_usage(&answer))
                 }
                 None if kind == TaskKind::Subagent => {
-                    message_rest_events(EXPLORE_FAILED, AnswerUsage::default())
+                    message_rest_events(EXPLORE_FAILED, &[], AnswerUsage::default())
                 }
                 None => overloaded_event("claumaleon: Antigravity did not answer; try again"),
             };
@@ -346,6 +384,17 @@ impl Handler {
             tracing::info!("a Message Thread request; Claude Code is asked to send it whole");
             return Ok(threads_refused().into());
         }
+        // The results of Claude Code's tools a handed-over subagent called.
+        if accounted
+            && contains(&bytes, TOOL_ID_PREFIX.as_bytes())
+            && let Ok(request) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(results) = tool_results(&request)
+        {
+            if let Some(res) = self.resume(results, &info, at_ms, started).await {
+                return Ok(res.into());
+            }
+            tracing::info!("no handed-over subagent waits for these tool results");
+        }
         if accounted
             && info.kind == TaskKind::Compact
             && config.antigravity.compact
@@ -354,7 +403,16 @@ impl Handler {
                 config.antigravity.project_files && info.project.is_some(),
             )
             && let Some(res) = self
-                .hand_over(TaskKind::Compact, None, None, prompt, &info, at_ms, started)
+                .hand_over(
+                    TaskKind::Compact,
+                    None,
+                    None,
+                    prompt,
+                    Vec::new(),
+                    &info,
+                    at_ms,
+                    started,
+                )
                 .await
         {
             return Ok(res.into());
@@ -366,22 +424,58 @@ impl Handler {
                 "Plan" => config.antigravity.plan,
                 _ => config.antigravity.explore,
             };
+            let tools = if config.antigravity.claude_tools {
+                serde_json::from_slice::<Value>(&bytes)
+                    .map(|r| claude_tools(&r))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if wanted
-                && let Ok(prompt) = explore_prompt(&bytes)
-                && let Some(res) = self
-                    .hand_over(
+                && let Ok(mut prompt) = explore_prompt(&bytes)
+                && let Some(res) = {
+                    if !tools.is_empty() {
+                        prompt.push_str(CLAUDE_TOOLS_NOTE);
+                    }
+                    self.hand_over(
                         TaskKind::Subagent,
                         Some(agent),
                         None,
                         prompt,
+                        tools,
                         &info,
                         at_ms,
                         started,
                     )
                     .await
+                }
             {
                 return Ok(res.into());
             }
+        }
+        // A general-purpose subagent changes files only through Claude Code's tools.
+        if accounted
+            && config.antigravity.general
+            && info.project.is_some()
+            && info.agent.as_deref() == Some(GENERAL_AGENT)
+            && let Ok(request) = serde_json::from_slice::<Value>(&bytes)
+            && is_general_start(info.agent.as_deref(), &request)
+            && let Some(tools) = Some(claude_tools(&request)).filter(|t| !t.is_empty())
+            && let Ok(prompt) = general_prompt(&bytes)
+            && let Some(res) = self
+                .hand_over(
+                    TaskKind::Subagent,
+                    Some(GENERAL_AGENT),
+                    None,
+                    prompt,
+                    tools,
+                    &info,
+                    at_ms,
+                    started,
+                )
+                .await
+        {
+            return Ok(res.into());
         }
         // Titles, labels and recaps whose answer format is known.
         if accounted
@@ -393,6 +487,7 @@ impl Handler {
                     Some(task.helper.name()),
                     Some(task.format),
                     task.prompt,
+                    Vec::new(),
                     &info,
                     at_ms,
                     started,
@@ -569,6 +664,7 @@ mod tests {
                 text: text.to_owned(),
                 model: "gemini-4-neon".to_owned(),
                 tokens: Tokens::default(),
+                calls: Vec::new(),
             })
         }
     }
@@ -653,6 +749,7 @@ mod tests {
                 None,
                 None,
                 "p".into(),
+                Vec::new(),
                 &info(true),
                 1,
                 Instant::now(),
@@ -682,6 +779,7 @@ mod tests {
                 None,
                 None,
                 "p".into(),
+                Vec::new(),
                 &info(true),
                 1,
                 Instant::now(),
@@ -700,6 +798,7 @@ mod tests {
                 None,
                 None,
                 "p".into(),
+                Vec::new(),
                 &info(true),
                 1,
                 Instant::now(),
@@ -721,6 +820,7 @@ mod tests {
                 None,
                 None,
                 "p".into(),
+                Vec::new(),
                 &info(true),
                 1,
                 Instant::now()
@@ -735,6 +835,7 @@ mod tests {
                 None,
                 None,
                 "p".into(),
+                Vec::new(),
                 &info(false),
                 1,
                 Instant::now()
@@ -749,6 +850,7 @@ mod tests {
                 Some("title"),
                 None,
                 "p".into(),
+                Vec::new(),
                 &info(true),
                 1,
                 Instant::now()

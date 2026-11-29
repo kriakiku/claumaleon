@@ -87,6 +87,7 @@ pub async fn run(paths: &Paths, listen: SocketAddr) -> Result<()> {
         let limits = Arc::new(quotas.clone());
         let agent = Arc::new(AgyAgent::new(
             paths.antigravity_workspace.clone(),
+            paths.bridges.clone(),
             secrets.clone(),
         ));
         let path = paths.antigravity.clone();

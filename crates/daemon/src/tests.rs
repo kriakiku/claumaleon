@@ -18,7 +18,7 @@ impl Agent for NoAgent {
         _prompt: &str,
         _task: &claumaleon_route::TaskModel,
         _project: Option<&std::path::Path>,
-        _read_dirs: &[std::path::PathBuf],
+        _access: &crate::Access,
         _settings: &claumaleon_route::Antigravity,
         _progress: Progress,
     ) -> Result<AgentAnswer, String> {

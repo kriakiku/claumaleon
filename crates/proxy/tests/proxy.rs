@@ -411,6 +411,7 @@ impl Offloader for FakeOffloader {
                 output: 60,
                 ..Tokens::default()
             },
+            calls: Vec::new(),
         })
     }
 }

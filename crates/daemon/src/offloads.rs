@@ -28,11 +28,15 @@ use claumaleon_control::{
 };
 use claumaleon_proxy::{OffloadAnswer, OffloadJob, Offloader, Routing};
 use claumaleon_route::models::QuotaGroup;
-use claumaleon_route::offload::check_answer;
+use claumaleon_route::offload::{
+    ClaudeTool, GENERAL_AGENT, NO_COMMANDS_NOTE, READ_COMMANDS_NOTE, ToolResult, ToolUse,
+    check_answer, token_of, tool_use_id,
+};
 use claumaleon_route::{Antigravity, TaskModel};
 use claumaleon_secrets::SecretName;
 use claumaleon_usage::{Limit, Quota, TaskKind, Tokens, Window};
-use tokio::sync::{Semaphore, oneshot};
+use serde_json::{Value, json};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
 /// How long a task waits for the user before it goes the usual way.
@@ -44,6 +48,20 @@ pub const RUN_TIMEOUT: Duration = Duration::from_secs(240);
 /// How long the agent may work on a read-only subagent's task: searching takes longer, and
 /// with the approval it stays within the ten minutes Claude Code waits for a response.
 pub const EXPLORE_TIMEOUT: Duration = Duration::from_secs(420);
+
+/// How long the agent may work on a subagent that calls Claude Code's tools, waiting for
+/// Claude Code included.
+pub const BRIDGE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// How long a subagent that called Claude Code's tools waits for their results (the user may
+/// be asked first) before it is stopped.
+pub const BRIDGE_IDLE: Duration = Duration::from_secs(15 * 60);
+
+/// The most calls of Claude Code's tools handed back at once.
+pub const MAX_CALLS_AT_ONCE: usize = 16;
+
+/// How long calls made together are gathered after the first.
+const GATHER_CALLS: Duration = Duration::from_millis(300);
 
 /// Tasks the agent works on at once; more wait for a turn.
 pub const MAX_RUNNING: usize = 2;
@@ -97,20 +115,60 @@ pub struct AgentAnswer {
     pub steps: Vec<Step>,
 }
 
+/// What the agent may use besides its working directory.
+#[derive(Debug, Default)]
+pub struct Access {
+    /// Directories it may read (existing, canonical).
+    pub read_dirs: Vec<PathBuf>,
+    /// Claude Code's tools it may call.
+    pub claude: Option<ClaudeTools>,
+}
+
+/// Claude Code's tools a subagent may call: each call goes to `calls` and waits for Claude
+/// Code's result.
+#[derive(Debug)]
+pub struct ClaudeTools {
+    /// The tools, as Claude Code defines them.
+    pub tools: Vec<ClaudeTool>,
+    /// Where calls go.
+    pub calls: mpsc::Sender<ToolCall>,
+}
+
+/// A call of one of Claude Code's tools.
+#[derive(Debug)]
+pub struct ToolCall {
+    /// The tool.
+    pub name: String,
+    /// Its input, fitted to the tool's schema.
+    pub input: Value,
+    /// Gets Claude Code's result.
+    pub reply: oneshot::Sender<ToolOutcome>,
+}
+
+/// Claude Code's result of a [`ToolCall`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutcome {
+    /// MCP content blocks.
+    pub content: Vec<Value>,
+    /// Whether it failed or was refused.
+    pub is_error: bool,
+}
+
 /// Runs the agent (`agy acp` in claumaleon; a fake in tests).
 #[async_trait::async_trait]
 pub trait Agent: Send + Sync {
     /// Runs `prompt` with the task's model and thinking level, signed in as `settings` say.
     /// The model may be a `…-latest` alias for the agent to resolve. With `project`, the
     /// agent works in that directory and may read (only read) its files and those of
-    /// `read_dirs` (existing, canonical); else in an empty one. `progress` sees the steps while it works (not necessarily every change, but the
-    /// last state also when it fails). Errors are for people.
+    /// `access.read_dirs`, and call Claude Code's tools in `access.claude`; else it works in an
+    /// empty one. `progress` sees the steps while it works (not necessarily every change, but
+    /// the last state also when it fails). Errors are for people.
     async fn run(
         &self,
         prompt: &str,
         task: &TaskModel,
         project: Option<&Path>,
-        read_dirs: &[PathBuf],
+        access: &Access,
         settings: &Antigravity,
         progress: Progress,
     ) -> Result<AgentAnswer, String>;
@@ -197,6 +255,8 @@ struct Inner {
     writing: Mutex<()>,
     running: Semaphore,
     helpers: Semaphore,
+    /// Subagents waiting for the results of Claude Code's tools, by token.
+    live: Mutex<HashMap<String, Live>>,
 }
 
 /// The handed-over requests. Cheap to clone; clones share everything.
@@ -257,13 +317,18 @@ fn project_dir(project: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// The directories the agent may read besides `project` ([`Antigravity::extra_read_dirs`]):
-/// those that exist and pass [`project_dir`], canonical, without repeats and without those
-/// inside `project` or inside another of them.
-fn read_dirs(settings: &Antigravity, project: &Path) -> Vec<PathBuf> {
+/// The directories the agent may read besides `project`: `first` (a subagent's whole
+/// workspace) then [`Antigravity::extra_read_dirs`]; those that exist and pass
+/// [`project_dir`], canonical, without repeats and without those inside `project` or inside
+/// another of them.
+fn read_dirs(settings: &Antigravity, project: &Path, first: Option<&str>) -> Vec<PathBuf> {
     let home = std::env::var("HOME").ok();
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for dir in settings.extra_read_dirs(home.as_deref()) {
+    let wanted = first
+        .map(str::to_owned)
+        .into_iter()
+        .chain(settings.extra_read_dirs(home.as_deref()));
+    for dir in wanted {
         let Some(dir) = project_dir(&dir) else {
             continue;
         };
@@ -298,6 +363,9 @@ fn wants(settings: &Antigravity, job: &OffloadJob) -> bool {
         TaskKind::Compact => settings.compact,
         TaskKind::Advisor => settings.advisor,
         TaskKind::Subagent if is_plan(job) => settings.plan,
+        TaskKind::Subagent if job.agent.as_deref() == Some(GENERAL_AGENT) => {
+            settings.general && !job.tools.is_empty()
+        }
         TaskKind::Subagent => settings.explore,
         TaskKind::Utility => settings.utility && job.format.is_some(),
         _ => false,
@@ -365,6 +433,7 @@ impl Offloads {
                 writing: Mutex::new(()),
                 running: Semaphore::new(MAX_RUNNING),
                 helpers: Semaphore::new(MAX_UTILITY_RUNNING),
+                live: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -557,11 +626,9 @@ impl Offloader for Offloads {
         }
         // A read-only subagent always reads the project; without a readable one it stays.
         let explore = job.kind == TaskKind::Subagent;
-        let explore_dir = if explore {
-            Some(job.project.as_deref().and_then(project_dir)?)
-        } else {
-            None
-        };
+        if explore && job.project.as_deref().and_then(project_dir).is_none() {
+            return None;
+        }
         let utility = job.kind == TaskKind::Utility;
         let chain = match job.kind {
             TaskKind::Advisor => settings.advisor_chain(),
@@ -622,6 +689,102 @@ impl Offloader for Offloads {
             }
         }
 
+        if job.kind != TaskKind::Subagent || job.tools.is_empty() {
+            return self.clone().work(job, settings, task, id, None).await;
+        }
+        // The agent works in the background; each of its calls of Claude Code's tools ends
+        // this response, and Claude Code's next request brings the results ([`resume`]).
+        let (calls_tx, calls) = mpsc::channel(MAX_CALLS_AT_ONCE);
+        let claude = ClaudeTools {
+            tools: job.tools.clone(),
+            calls: calls_tx,
+        };
+        let model = task.model.clone();
+        let work = tokio::spawn(self.clone().work(job, settings, task, id, Some(claude)));
+        let live = Live {
+            token: format!("{id}t{:x}", crate::now_ms()),
+            id,
+            model,
+            calls,
+            work,
+            waiting: HashMap::new(),
+            next_call: 0,
+            turn: 0,
+        };
+        self.drive(live).await
+    }
+
+    async fn resume(&self, results: Vec<ToolResult>) -> Option<OffloadAnswer> {
+        let token = token_of(&results.first()?.id)?.to_owned();
+        let mut live = {
+            let mut parked = self.inner.live.lock().ok()?;
+            // Results of calls answered before (a retried request) are not these calls'.
+            if !parked
+                .get(&token)?
+                .waiting
+                .keys()
+                .any(|id| results.iter().any(|r| &r.id == id))
+            {
+                return None;
+            }
+            parked.remove(&token)?
+        };
+        for r in results {
+            if let Some(reply) = live.waiting.remove(&r.id) {
+                let _ = reply.send(ToolOutcome {
+                    content: r.content,
+                    is_error: r.is_error,
+                });
+            }
+        }
+        for (_, reply) in live.waiting.drain() {
+            let _ = reply.send(ToolOutcome {
+                content: vec![
+                    json!({"type": "text", "text": "Claude Code brought no result for this call."}),
+                ],
+                is_error: true,
+            });
+        }
+        self.drive(live).await
+    }
+}
+
+/// A subagent that works with Claude Code's tools, between its calls.
+struct Live {
+    /// What its calls' ids carry ([`tool_use_id`]).
+    token: String,
+    /// Its entry.
+    id: u64,
+    /// The model it runs on, as asked for.
+    model: String,
+    calls: mpsc::Receiver<ToolCall>,
+    /// The agent's run; its end is the subagent's answer.
+    work: tokio::task::JoinHandle<Option<OffloadAnswer>>,
+    /// Calls given to Claude Code, by id, waiting for their results.
+    waiting: HashMap<String, oneshot::Sender<ToolOutcome>>,
+    next_call: u64,
+    /// How many times it went back to Claude Code.
+    turn: u64,
+}
+
+impl Offloads {
+    /// Runs the admitted task `id` with `task`'s model and gives its answer, or `None` when it
+    /// failed (the entry says why). With `claude`, the agent may call Claude Code's tools.
+    async fn work(
+        self,
+        job: OffloadJob,
+        settings: Antigravity,
+        task: TaskModel,
+        id: u64,
+        claude: Option<ClaudeTools>,
+    ) -> Option<OffloadAnswer> {
+        let explore = job.kind == TaskKind::Subagent;
+        let explore_dir = if explore {
+            job.project.as_deref().and_then(project_dir)
+        } else {
+            None
+        };
+        let utility = job.kind == TaskKind::Utility;
         let pool = if utility {
             &self.inner.helpers
         } else {
@@ -641,16 +804,21 @@ impl Offloader for Offloads {
                 })
                 .flatten()
         });
-        let timeout = if explore {
+        let timeout = if claude.is_some() {
+            BRIDGE_TIMEOUT
+        } else if explore {
             EXPLORE_TIMEOUT
         } else if utility {
             UTILITY_TIMEOUT
         } else {
             RUN_TIMEOUT
         };
+        // A subagent works in Claude Code's working directory, as the original would, and
+        // reads the rest of the folder the chat worked in.
+        let whole = explore.then_some(job.workspace.as_deref()).flatten();
         let extra = project
             .as_deref()
-            .map(|p| read_dirs(&settings, p))
+            .map(|p| read_dirs(&settings, p, whole))
             .unwrap_or_default();
         if let Some(dir) = &project {
             let dir = dir.to_string_lossy().into_owned();
@@ -663,10 +831,25 @@ impl Offloader for Offloads {
                 e.read_dirs = shown;
             });
         }
-        let prompt = if extra.is_empty() {
-            Cow::Borrowed(job.prompt.as_str())
-        } else {
-            Cow::Owned(format!("{}{}", job.prompt, read_dirs_note(&extra)))
+        let prompt = match &project {
+            None => Cow::Borrowed(job.prompt.as_str()),
+            Some(_) => {
+                let commands = if settings.read_commands() {
+                    READ_COMMANDS_NOTE
+                } else {
+                    NO_COMMANDS_NOTE
+                };
+                let dirs = if extra.is_empty() {
+                    String::new()
+                } else {
+                    read_dirs_note(&extra)
+                };
+                Cow::Owned(format!("{}{dirs}{commands}", job.prompt))
+            }
+        };
+        let access = Access {
+            read_dirs: extra,
+            claude,
         };
         // Kept in memory as they come; written with the outcome.
         let progress: Progress = {
@@ -683,7 +866,7 @@ impl Offloader for Offloads {
                 &prompt,
                 &task,
                 project.as_deref(),
-                &extra,
+                &access,
                 &settings,
                 progress,
             ),
@@ -725,6 +908,7 @@ impl Offloader for Offloads {
                     text: answer.text,
                     model: answer.model,
                     tokens: answer.tokens,
+                    calls: Vec::new(),
                 })
             }
             Err(error) => {
@@ -737,6 +921,98 @@ impl Offloader for Offloads {
                 None
             }
         }
+    }
+
+    /// Waits for what the live subagent does next: its answer (it ended), or calls of Claude
+    /// Code's tools, which it hands back as `tool_use` and parks the subagent until Claude Code
+    /// brings their results ([`Offloader::resume`]) or [`BRIDGE_IDLE`] passes.
+    async fn drive(&self, mut live: Live) -> Option<OffloadAnswer> {
+        let first = tokio::select! {
+            done = &mut live.work => return done.ok().flatten(),
+            call = live.calls.recv() => call,
+            () = tokio::time::sleep(EXPLORE_TIMEOUT) => {
+                live.work.abort();
+                self.fail(live.id, format!(
+                    "no answer and no tool call within {} seconds",
+                    EXPLORE_TIMEOUT.as_secs()
+                ));
+                return None;
+            }
+        };
+        let Some(first) = first else {
+            // The agent let go of Claude Code's tools: its run is ending.
+            return (&mut live.work).await.ok().flatten();
+        };
+        let mut calls = vec![first];
+        while calls.len() < MAX_CALLS_AT_ONCE
+            && let Ok(Some(more)) = tokio::time::timeout(GATHER_CALLS, live.calls.recv()).await
+        {
+            calls.push(more);
+        }
+        let mut uses = Vec::with_capacity(calls.len());
+        for call in calls {
+            live.next_call += 1;
+            let id = tool_use_id(&live.token, live.next_call);
+            live.waiting.insert(id.clone(), call.reply);
+            uses.push(ToolUse {
+                id,
+                name: call.name,
+                input: call.input,
+            });
+        }
+        live.turn += 1;
+        let (token, turn, model) = (live.token.clone(), live.turn, live.model.clone());
+        tracing::info!(
+            id = live.id,
+            calls = uses.len(),
+            "the agent called Claude Code's tools"
+        );
+        if let Ok(mut parked) = self.inner.live.lock() {
+            parked.insert(token.clone(), live);
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(BRIDGE_IDLE).await;
+            this.expire(&token, turn);
+        });
+        Some(OffloadAnswer {
+            text: String::new(),
+            model,
+            tokens: Tokens::default(),
+            calls: uses,
+        })
+    }
+
+    /// Stops the subagent `token` if it still waits for the results of turn `turn`.
+    fn expire(&self, token: &str, turn: u64) {
+        let live = {
+            let Ok(mut parked) = self.inner.live.lock() else {
+                return;
+            };
+            if parked.get(token).is_none_or(|l| l.turn != turn) {
+                return;
+            }
+            parked.remove(token)
+        };
+        // A run that ended meanwhile (the agent gave up waiting) has written its outcome.
+        if let Some(live) = live.filter(|l| !l.work.is_finished()) {
+            live.work.abort();
+            self.fail(
+                live.id,
+                format!(
+                    "Claude Code brought no tool results back within {} minutes",
+                    BRIDGE_IDLE.as_secs() / 60
+                ),
+            );
+        }
+    }
+
+    fn fail(&self, id: u64, why: String) {
+        tracing::warn!(id, %why, "antigravity failed");
+        self.update(id, |e| {
+            e.state = OffloadState::Failed;
+            e.error = Some(why);
+        });
     }
 }
 
@@ -758,10 +1034,11 @@ mod tests {
             prompt: &str,
             task: &TaskModel,
             project: Option<&Path>,
-            read_dirs: &[PathBuf],
-            _: &Antigravity,
+            access: &Access,
+            settings: &Antigravity,
             progress: Progress,
         ) -> Result<AgentAnswer, String> {
+            let read_dirs = &access.read_dirs;
             progress(vec![Step::Thought {
                 text: "Reading.".into(),
             }]);
@@ -770,6 +1047,16 @@ mod tests {
             for d in read_dirs {
                 assert!(prompt.contains(&format!("\n- {}", d.display())), "named");
             }
+            let note = match (project, settings.read_commands()) {
+                (None, _) => None,
+                (Some(_), true) => Some(READ_COMMANDS_NOTE),
+                (Some(_), false) => Some(NO_COMMANDS_NOTE),
+            };
+            assert_eq!(note.is_some_and(|n| prompt.ends_with(n)), note.is_some());
+            assert!(
+                project.is_some() || !prompt.contains("shell commands"),
+                "no word of commands without files"
+            );
             self.answer.map_err(str::to_owned).map(|t| AgentAnswer {
                 steps: vec![
                     Step::Thought {
@@ -842,6 +1129,153 @@ mod tests {
             }),
             Arc::new(Fixed(limits)),
         )
+    }
+
+    /// Calls Claude Code's first tool `calls` times, then answers with what came back.
+    struct Caller {
+        calls: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl Agent for Caller {
+        async fn run(
+            &self,
+            _: &str,
+            task: &TaskModel,
+            _: Option<&Path>,
+            access: &Access,
+            _: &Antigravity,
+            _: Progress,
+        ) -> Result<AgentAnswer, String> {
+            let claude = access.claude.as_ref().ok_or("no tools")?;
+            let mut got = Vec::new();
+            for i in 0..self.calls {
+                let (reply, rx) = oneshot::channel();
+                claude
+                    .calls
+                    .send(ToolCall {
+                        name: claude.tools[0].name.clone(),
+                        input: json!({"command": format!("ls {i}")}),
+                        reply,
+                    })
+                    .await
+                    .map_err(|_| "gone")?;
+                let outcome = rx.await.map_err(|_| "no result")?;
+                got.push(outcome.content[0]["text"].as_str().unwrap_or("").to_owned());
+            }
+            Ok(AgentAnswer {
+                text: format!("Done: {}", got.join(", ")),
+                model: task.model.clone(),
+                tokens: Tokens::default(),
+                tool_calls: 1,
+                steps: Vec::new(),
+            })
+        }
+        async fn probe(&self, _: &Antigravity) -> AgentState {
+            AgentState::default()
+        }
+        async fn sign_in(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn sign_out(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn calling(settings: &str, calls: usize) -> Offloads {
+        let config = Config::parse(&format!("[antigravity]\n{settings}")).unwrap();
+        Offloads::memory(
+            Arc::new(Routing::new(config)),
+            Arc::new(Caller { calls }),
+            Arc::new(Fixed(Vec::new())),
+        )
+    }
+
+    fn general(project: &Path) -> OffloadJob {
+        OffloadJob {
+            agent: Some(GENERAL_AGENT.into()),
+            project: Some(project.to_string_lossy().into_owned()),
+            tools: vec![ClaudeTool {
+                name: "Bash".into(),
+                description: "Run a command".into(),
+                input_schema: json!({"type": "object"}),
+            }],
+            ..job(TaskKind::Subagent)
+        }
+    }
+
+    fn result(id: &str, text: &str) -> ToolResult {
+        ToolResult {
+            id: id.to_owned(),
+            content: vec![json!({"type": "text", "text": text})],
+            is_error: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn subagents_call_claude_codes_tools_between_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let o = calling("general = true\nauto_approve = true", 2);
+        let first = o.offload(general(dir.path())).await.unwrap();
+        assert_eq!(first.calls.len(), 1);
+        assert_eq!(first.calls[0].name, "Bash");
+        assert_eq!(first.calls[0].input["command"], "ls 0");
+        let id = first.calls[0].id.clone();
+        assert!(token_of(&id).is_some());
+        assert_eq!(o.report().entries[0].state, OffloadState::Running);
+
+        let second = o.resume(vec![result(&id, "a.rs")]).await.unwrap();
+        assert_eq!(second.calls.len(), 1);
+        assert_ne!(second.calls[0].id, id);
+        assert!(
+            o.resume(vec![result(&id, "again")]).await.is_none(),
+            "an answered call is not waited for"
+        );
+        let done = o
+            .resume(vec![result(&second.calls[0].id, "b.rs")])
+            .await
+            .unwrap();
+        assert!(done.calls.is_empty());
+        assert_eq!(done.text, "Done: a.rs, b.rs");
+        assert_eq!(o.report().entries[0].state, OffloadState::Done);
+        assert!(
+            o.resume(vec![result("toolu_cmlnzz_1", "x")])
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn general_purpose_needs_its_switch_and_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let o = calling("auto_approve = true\nexplore = true", 1);
+        assert!(
+            o.offload(general(dir.path())).await.is_none(),
+            "general is off"
+        );
+        let o = calling("general = true\nauto_approve = true", 1);
+        let no_tools = OffloadJob {
+            tools: Vec::new(),
+            ..general(dir.path())
+        };
+        assert!(o.offload(no_tools).await.is_none());
+        assert!(o.report().entries.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_subagent_nobody_answers_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let o = calling("general = true\nauto_approve = true", 1);
+        let first = o.offload(general(dir.path())).await.unwrap();
+        tokio::time::sleep(BRIDGE_IDLE + Duration::from_secs(1)).await;
+        let e = &o.report().entries[0];
+        assert_eq!(e.state, OffloadState::Failed);
+        assert!(e.error.as_ref().unwrap().contains("no tool results"));
+        assert!(
+            o.resume(vec![result(&first.calls[0].id, "late")])
+                .await
+                .is_none()
+        );
     }
 
     fn offloads(settings: &str, answer: Result<&'static str, &'static str>) -> Offloads {
@@ -949,6 +1383,7 @@ mod tests {
             workspace: None,
             model: Some("claude-sonnet-5".into()),
             prompt: format!("Summarize{}", "x".repeat(20_000)),
+            tools: Vec::new(),
         }
     }
 
@@ -1016,6 +1451,33 @@ mod tests {
             "not the root"
         );
         assert_eq!(o.report().entries.len(), 1, "no entry for those");
+    }
+
+    #[tokio::test]
+    async fn subagents_read_where_the_whole_chat_worked() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let explore = OffloadJob {
+            project: Some(text(&project)),
+            workspace: Some(text(dir.path())),
+            ..job(TaskKind::Subagent)
+        };
+        for config in ["", "\nread_commands = false"] {
+            let o = offloads(
+                &format!("explore = true\nauto_approve = true\nclaude_dirs = false{config}"),
+                Ok("Found it."),
+            );
+            o.offload(explore.clone()).await.unwrap();
+            let e = &o.report().entries[0];
+            assert_eq!(
+                e.files.as_deref(),
+                project.canonicalize().unwrap().to_str(),
+                "it works where Claude Code does"
+            );
+            assert_eq!(e.read_dirs, [text(&dir.path().canonicalize().unwrap())]);
+        }
     }
 
     #[tokio::test]

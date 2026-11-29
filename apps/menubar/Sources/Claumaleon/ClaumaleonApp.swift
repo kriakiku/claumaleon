@@ -116,7 +116,7 @@ struct MenuView: View {
                 UsageSummaryLine()
                 LimitsSummaryLine()
                 if let a = state.status?.antigravity, a.on {
-                    Text("Antigravity: \([a.compact ? "compaction" : nil, a.advisor ? "advisor" : nil, a.explore ? "Explore" : nil, a.plan ? "Plan" : nil, a.utility ? "titles" : nil].compactMap { $0 }.joined(separator: ", "))"
+                    Text("Antigravity: \([a.compact ? "compaction" : nil, a.advisor ? "advisor" : nil, a.explore ? "Explore" : nil, a.plan ? "Plan" : nil, a.general ? "general-purpose" : nil, a.utility ? "titles" : nil].compactMap { $0 }.joined(separator: ", "))"
                         + (a.autoApprove ? ", approved automatically" : ", asks first"))
                         .font(.caption)
                         .foregroundStyle(.secondary)

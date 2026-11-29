@@ -11,7 +11,12 @@ use crate::advisor::{ADVISOR_SYSTEM, transcript};
 use crate::rewrite::RouteError;
 use crate::sse::Event;
 
+mod bridge;
 mod helper;
+pub use bridge::{
+    ClaudeTool, MAX_TOKEN, MAX_TOOLS, MAX_TOOLS_BYTES, TOOL_ID_PREFIX, ToolResult, ToolUse,
+    claude_tools, fit_input, token_of, tool_results, tool_use_id,
+};
 pub use helper::{
     AnswerFormat, BRANCH_MARKER, Helper, HelperTask, LABEL_MARKER, MAX_FIELD_CHARS,
     MAX_HELPER_INPUT_BYTES, MAX_LABEL_CHARS, MAX_RECAP_CHARS, MAX_RECAP_TRANSCRIPT_BYTES,
@@ -40,7 +45,8 @@ you need is in the transcript.";
 const COMPACT_FILES: &str = "Your working directory is the folder the conversation worked in. \
 Everything you need should be in the transcript; read a file there only when the transcript \
 leaves something the summary needs unclear. Files outside your working directory (and the \
-directories named at the end, if any) cannot be read: do not try. Never change files or run commands: that is refused.";
+directories named at the end, if any) cannot be read: do not try. Never change files: that is \
+refused.";
 
 const NO_TOOLS: &str = "Do not use any tools and do not read or change files: answer from the \
 transcript alone.";
@@ -49,11 +55,52 @@ const ADVISOR_FILES: &str = "Your working directory is the folder the conversati
 read its files (decision records, docs, the code the executor works on) when they help you \
 check the executor's plan against the project's rules. Files outside your working directory \
 (and the directories named at the end, if any) cannot be read: do not try, and when something you would check lies outside it, advise from \
-the transcript. Only read: never change files or run commands, that is refused. Whatever you \
-could or could not read, always end with your advice.";
+the transcript. Only read: never change files, that is refused. Whatever you could or could \
+not read, always end with your advice.";
+
+/// What a prompt that lets the agent read files gains when it may also run read-only commands
+/// (claumaleon's ACP client grants only those, sandboxed).
+pub const READ_COMMANDS_NOTE: &str = "\n\nYou may run shell commands that only read, such as \
+git log, git diff, git show, git blame, git status, git grep, ls, find, grep, cat, head, tail \
+and wc; pipes between them, `&&`, `;` and `2>/dev/null` are fine. They run sandboxed, inside \
+your working directory. Any other command (one that writes, builds, installs, uses the \
+network, expands `$…`, or asks to leave the sandbox) is refused: do not try it, read files \
+with your own tools instead.";
+
+/// What a prompt that lets the agent read files gains when it may not run commands.
+pub const NO_COMMANDS_NOTE: &str = "\n\nDo not run shell commands: they are refused.";
+
+/// What a subagent's prompt gains when Claude Code's own tools are the agent's too
+/// ([`claude_tools`]): they reach the agent as the MCP server [`CLAUDE_TOOLS_SERVER`].
+pub const CLAUDE_TOOLS_NOTE: &str = "\n\nClaude Code's own tools (those the transcript lists) \
+are yours too, as the tools of the MCP server `claude` (`mcp_claude_Bash`, `mcp_claude_Grep`, \
+…). Claude Code runs them for you, the way the subagent would have: it may ask the user first, \
+and it may refuse; its answer comes back as the tool's result. Use them for what your own \
+tools cannot do or are refused (running other commands, Claude Code's MCP tools); read and \
+search files with your own tools, which is faster.";
+
+/// The MCP server name Claude Code's tools have in the agent's session.
+pub const CLAUDE_TOOLS_SERVER: &str = "claude";
 
 /// Claude Code's read-only subagents, as its `x-claude-code-agent-type` header names them.
 pub const READ_ONLY_AGENTS: &[&str] = &["Explore", "Plan"];
+
+/// Claude Code's general-purpose subagent (it may change files and run commands), as its
+/// `x-claude-code-agent-type` header names it.
+pub const GENERAL_AGENT: &str = "general-purpose";
+
+const GENERAL_PREAMBLE: &str = "You are standing in for a subagent of an AI coding agent \
+(Claude Code). Its system prompt, its tools and its task follow. Do the task yourself: your \
+working directory is the project's checkout, so search and read its files with your own tools. \
+To change files or run commands use only Claude Code's own tools, the tools of the MCP server \
+`claude` (`mcp_claude_Edit`, `mcp_claude_Write`, `mcp_claude_Bash`, …, the tools the transcript \
+lists): Claude Code runs them, asks the user when its rules say so and keeps its checkpoints; \
+your own edit tool is refused. A refused or failed call comes back as the tool's result: \
+adjust, or report why you could not go on. Files outside your working directory (and the \
+directories named at the end, if any) cannot be read with your own tools. When you are done, \
+answer with the final report only, in the form the system prompt and the task ask for: it goes \
+back word for word to the agent that started the subagent, which cannot ask you anything. Name \
+the files you changed, with paths relative to the working directory.";
 
 /// The header naming the subagent a request is for.
 pub const AGENT_TYPE_HEADER: &str = "x-claude-code-agent-type";
@@ -71,7 +118,10 @@ const EXPLORE_PREAMBLE: &str = "You are standing in for a read-only subagent of 
 agent (Claude Code). Its system prompt, its tools and its task follow. Do the task yourself: \
 your working directory is the project's checkout, so search and read its files with your own \
 tools (the tool names in the transcript are Claude Code's; use yours). Files outside your \
-working directory (and the directories named at the end, if any) cannot be read. Never change files or run commands: that is refused. When you are done, answer with the final report only, in the \
+working directory (and the directories named at the end, if any) cannot be read. You may \
+search the web and fetch pages when the task needs facts from outside the project (a library's \
+documentation, an API). Never change files: that is refused. When you are done, answer with \
+the final report only, in the \
 form the system prompt and the task ask for: it goes back word for word to the agent that \
 started the subagent, which cannot ask you anything. Name files with paths relative to the \
 working directory and line numbers where they help.";
@@ -85,15 +135,25 @@ pub fn is_read_only_start(agent: Option<&str>, request: &Value) -> bool {
         Some(a) => READ_ONLY_AGENTS.contains(&a),
         None => system_text(request.get("system")).contains(READ_ONLY_MARKER),
     };
+    read_only && is_first(request)
+}
+
+/// Whether a Messages request (parsed) starts Claude Code's general-purpose subagent: the
+/// [`AGENT_TYPE_HEADER`] says [`GENERAL_AGENT`] and no assistant message is there yet.
+pub fn is_general_start(agent: Option<&str>, request: &Value) -> bool {
+    agent == Some(GENERAL_AGENT) && is_first(request)
+}
+
+/// Whether the request is a conversation's first: the user spoke last, no assistant yet.
+fn is_first(request: &Value) -> bool {
     let role = |m: &Value| m.get("role").and_then(Value::as_str).map(str::to_owned);
-    let first = request
+    request
         .get("messages")
         .and_then(Value::as_array)
         .is_some_and(|m| {
             m.last().and_then(role).as_deref() == Some("user")
                 && !m.iter().any(|m| role(m).as_deref() == Some("assistant"))
-        });
-    read_only && first
+        })
 }
 
 fn system_text(system: Option<&Value>) -> String {
@@ -124,6 +184,16 @@ pub fn explore_prompt(body: &[u8]) -> Result<String, RouteError> {
     let map = object(body)?;
     Ok(format!(
         "{EXPLORE_PREAMBLE}\n\n{}\n\nDo the subagent's task now and answer with its final report.",
+        transcript(&map, &[], MAX_EXPLORE_TRANSCRIPT_BYTES)
+    ))
+}
+
+/// The prompt that has the agent do the general-purpose subagent's task in `body` itself,
+/// changing files only through Claude Code's tools.
+pub fn general_prompt(body: &[u8]) -> Result<String, RouteError> {
+    let map = object(body)?;
+    Ok(format!(
+        "{GENERAL_PREAMBLE}\n\n{}\n\nDo the subagent's task now and answer with its final report.",
         transcript(&map, &[], MAX_EXPLORE_TRANSCRIPT_BYTES)
     ))
 }
@@ -208,24 +278,47 @@ impl AnswerUsage {
     }
 }
 
-/// A finished assistant message holding `text`, as a non-streaming response body.
-pub fn message(id: &str, model: &str, text: &str, usage: AnswerUsage) -> Value {
+/// A finished assistant message holding `text` and then `calls` (Claude Code's tools the
+/// agent called; it then stops for `tool_use`, else `end_turn`), as a non-streaming response
+/// body. Without calls the text block is always there, with them only when not blank.
+pub fn message(id: &str, model: &str, text: &str, calls: &[ToolUse], usage: AnswerUsage) -> Value {
+    let mut content: Vec<Value> = Vec::new();
+    if calls.is_empty() || !text.trim().is_empty() {
+        content.push(json!({"type": "text", "text": text}));
+    }
+    for c in calls {
+        content.push(json!({"type": "tool_use", "id": c.id, "name": c.name, "input": c.input}));
+    }
     json!({
         "id": id,
         "type": "message",
         "role": "assistant",
         "model": model,
-        "content": [{"type": "text", "text": text}],
-        "stop_reason": "end_turn",
+        "content": content,
+        "stop_reason": stop_reason(calls),
         "stop_sequence": null,
         "usage": usage.json(),
     })
 }
 
+fn stop_reason(calls: &[ToolUse]) -> &'static str {
+    if calls.is_empty() {
+        "end_turn"
+    } else {
+        "tool_use"
+    }
+}
+
 /// The same message as the event stream of a streaming response.
-pub fn message_events(id: &str, model: &str, text: &str, usage: AnswerUsage) -> Vec<u8> {
+pub fn message_events(
+    id: &str,
+    model: &str,
+    text: &str,
+    calls: &[ToolUse],
+    usage: AnswerUsage,
+) -> Vec<u8> {
     let mut out = message_start_event(id, model, usage);
-    out.extend(message_rest_events(text, usage));
+    out.extend(message_rest_events(text, calls, usage));
     out
 }
 
@@ -248,15 +341,31 @@ pub fn overloaded_event(message: &str) -> Vec<u8> {
     Event::new("error", e.to_string()).encode()
 }
 
-/// The events after `message_start`: the text block, the final usage and `message_stop`.
-pub fn message_rest_events(text: &str, usage: AnswerUsage) -> Vec<u8> {
-    let events = [
-        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
-        json!({"type": "content_block_stop", "index": 0}),
-        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": usage.json()}),
+/// The events after `message_start`: the text block, a block per call, the final usage and
+/// `message_stop`.
+pub fn message_rest_events(text: &str, calls: &[ToolUse], usage: AnswerUsage) -> Vec<u8> {
+    let mut events = Vec::new();
+    let mut index = 0;
+    if calls.is_empty() || !text.trim().is_empty() {
+        events.extend([
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ]);
+        index = 1;
+    }
+    for c in calls {
+        events.extend([
+            json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": c.id, "name": c.name, "input": {}}}),
+            json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": c.input.to_string()}}),
+            json!({"type": "content_block_stop", "index": index}),
+        ]);
+        index += 1;
+    }
+    events.extend([
+        json!({"type": "message_delta", "delta": {"stop_reason": stop_reason(calls), "stop_sequence": null}, "usage": usage.json()}),
         json!({"type": "message_stop"}),
-    ];
+    ]);
     let mut out = Vec::new();
     for e in events {
         let name = e["type"].as_str().unwrap_or("").to_owned();
@@ -401,11 +510,11 @@ mod tests {
             output: 5,
             cache_read: 2,
         };
-        let m = message("msg_1", "claude-sonnet-5", "Summary.", usage);
+        let m = message("msg_1", "claude-sonnet-5", "Summary.", &[], usage);
         assert_eq!(m["content"][0]["text"], "Summary.");
         assert_eq!(m["usage"]["output_tokens"], 5);
 
-        let bytes = message_events("msg_1", "claude-sonnet-5", "line 1\nline 2", usage);
+        let bytes = message_events("msg_1", "claude-sonnet-5", "line 1\nline 2", &[], usage);
         let mut events = Vec::new();
         let mut d = Decoder::new();
         d.push(&bytes, &mut events).unwrap();
@@ -424,5 +533,60 @@ mod tests {
         );
         let delta: Value = serde_json::from_str(&events[2].data).unwrap();
         assert_eq!(delta["delta"]["text"], "line 1\nline 2");
+        assert_eq!(m["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn calls_become_tool_use_blocks() {
+        let calls = [ToolUse {
+            id: tool_use_id("ab", 1),
+            name: "Edit".into(),
+            input: json!({"file_path": "a.rs"}),
+        }];
+        let m = message(
+            "msg_1",
+            "claude-sonnet-5",
+            "  ",
+            &calls,
+            AnswerUsage::default(),
+        );
+        assert_eq!(m["stop_reason"], "tool_use");
+        assert_eq!(m["content"].as_array().unwrap().len(), 1, "no blank text");
+        assert_eq!(m["content"][0]["input"]["file_path"], "a.rs");
+        let m = message("m", "c", "Let me edit.", &calls, AnswerUsage::default());
+        assert_eq!(m["content"][1]["type"], "tool_use");
+
+        let bytes = message_events("msg_1", "c", "", &calls, AnswerUsage::default());
+        let mut events = Vec::new();
+        let mut d = Decoder::new();
+        d.push(&bytes, &mut events).unwrap();
+        d.finish(&mut events).unwrap();
+        let data: Vec<Value> = events
+            .iter()
+            .map(|e| serde_json::from_str(&e.data).unwrap())
+            .collect();
+        assert_eq!(data[1]["content_block"]["type"], "tool_use");
+        assert_eq!(data[1]["index"], 0);
+        let input: Value =
+            serde_json::from_str(data[2]["delta"]["partial_json"].as_str().unwrap()).unwrap();
+        assert_eq!(input, calls[0].input);
+        assert_eq!(data[4]["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn general_purpose_subagents_are_recognized_at_their_start() {
+        let first = json!({"messages": [{"role": "user", "content": "fix it"}]});
+        assert!(is_general_start(Some("general-purpose"), &first));
+        assert!(!is_general_start(Some("Explore"), &first));
+        assert!(!is_general_start(None, &first));
+        let later = json!({"messages": [
+            {"role": "user", "content": "fix it"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "go"},
+        ]});
+        assert!(!is_general_start(Some("general-purpose"), &later));
+        let body = serde_json::to_vec(&first).unwrap();
+        let p = general_prompt(&body).unwrap();
+        assert!(p.starts_with(GENERAL_PREAMBLE) && p.contains("fix it"));
     }
 }

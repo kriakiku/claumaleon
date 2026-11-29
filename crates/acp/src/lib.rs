@@ -4,11 +4,15 @@
 //!
 //! It does exactly what handing a task to an agent needs: start, open a session, set its
 //! options, send one text prompt and collect the agent's text. The client offers the agent no
-//! file system and no terminal, and answers every permission request with the agent's own
-//! "reject" option. What the agent may do without asking (Antigravity reads files in the
-//! session's working directory) is its own; the answer counts the tool calls it made and
-//! those that changed something, so the caller can refuse such an answer. Lines and the
-//! collected answer are bounded.
+//! file system and no terminal, and answers permission requests with the agent's own
+//! "reject" option, except, when its [`Permissions`] say so, a shell command that only reads
+//! ([`commands::is_read_only`]) and does not ask to leave the agent's sandbox. What the agent
+//! may do without asking (Antigravity reads files in the session's working directory and
+//! searches the web) is its own; the answer counts the tool calls it made and those that
+//! changed something without being allowed, so the caller can refuse such an answer. Lines
+//! and the collected answer are bounded.
+
+pub mod commands;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -34,6 +38,22 @@ pub const MAX_STEP_LABEL: usize = 512;
 
 /// The most paths kept per tool call.
 pub const MAX_STEP_PATHS: usize = 8;
+
+/// The most commands allowed in one turn; later ones are refused.
+pub const MAX_ALLOWED: usize = 200;
+
+/// Which permission requests the client grants.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Permissions {
+    /// None: every request gets the agent's "reject" option.
+    #[default]
+    Deny,
+    /// Shell commands that only read ([`commands::is_read_only`]) and do not ask to bypass
+    /// the agent's sandbox (Antigravity's `BypassSandbox`) run once each; everything else is
+    /// refused. Meant for an agent started sandboxed (`agy acp --sandbox`), so that even a
+    /// command the check misjudges cannot write the project or reach the network.
+    ReadCommands,
+}
 
 /// One step of the agent's turn, as it showed it: what it thought, what it wrote and which
 /// tools it called. Tool output (file contents) is not kept.
@@ -267,14 +287,18 @@ pub struct Answer {
     /// How many tool calls the agent started.
     pub tool_calls: u32,
     /// How many tool calls that change things (kinds `edit`, `delete`, `move`, `execute`)
-    /// completed: none should, as every permission is denied.
+    /// completed without being allowed: none should.
     pub changed: u32,
+    /// How many permission requests (read-only commands) were allowed.
+    pub allowed: u32,
     /// Where in `text` the last tool call started: what the agent wrote before it is
     /// narration ("let me read …"), not the answer.
     pub after_tools: usize,
     /// The turn step by step, bounded ([`MAX_STEPS`], [`MAX_TRACE_TEXT`]).
     pub steps: Vec<Step>,
     trace_text: usize,
+    /// The tool calls allowed, by id: their completion changes nothing.
+    allowed_ids: Vec<String>,
 }
 
 impl Answer {
@@ -431,6 +455,8 @@ impl Answer {
         self.denied += later.denied;
         self.tool_calls += later.tool_calls;
         self.changed += later.changed;
+        self.allowed += later.allowed;
+        self.allowed_ids.extend(later.allowed_ids);
         for step in later.steps {
             if self.cut() {
                 break;
@@ -460,6 +486,32 @@ pub struct Client<R, W> {
     reader: BufReader<R>,
     writer: W,
     next_id: u64,
+    permissions: Permissions,
+    mcp_tools: Option<String>,
+}
+
+/// An MCP server the agent starts for a session (stdio transport).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServer {
+    /// Its name; the agent names its tools after it (Antigravity: `mcp_<name>_<tool>`).
+    pub name: String,
+    /// The program to run.
+    pub command: String,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// Environment variables set for it.
+    pub env: Vec<(String, String)>,
+}
+
+impl McpServer {
+    fn to_json(&self) -> Value {
+        let env: Vec<Value> = self
+            .env
+            .iter()
+            .map(|(k, v)| json!({"name": k, "value": v}))
+            .collect();
+        json!({"name": self.name, "command": self.command, "args": self.args, "env": env})
+    }
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
@@ -469,7 +521,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
             reader: BufReader::new(reader),
             writer,
             next_id: 0,
+            permissions: Permissions::Deny,
+            mcp_tools: None,
         }
+    }
+
+    /// The client, also granting (once each) the calls of tools whose name starts with
+    /// `prefix`: the tools of an MCP server the caller offered with
+    /// [`Client::new_session_with`] and serves itself (Antigravity names them
+    /// `mcp_<server>_<tool>`). Such calls are not limited by [`MAX_ALLOWED`]: the server
+    /// decides about each.
+    pub fn with_mcp_tools(mut self, prefix: impl Into<String>) -> Self {
+        self.mcp_tools = Some(prefix.into()).filter(|p: &String| !p.is_empty());
+        self
+    }
+
+    /// The client, granting `permissions`.
+    pub fn with_permissions(mut self, permissions: Permissions) -> Self {
+        self.permissions = permissions;
+        self
     }
 
     /// Starts the protocol, offering no file system and no terminal.
@@ -513,8 +583,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
 
     /// Opens a session working in `cwd` (an absolute path), without MCP servers.
     pub async fn new_session(&mut self, cwd: &str) -> Result<Session, AcpError> {
+        self.new_session_with(cwd, &[]).await
+    }
+
+    /// Opens a session working in `cwd` (an absolute path), whose agent starts `servers`.
+    pub async fn new_session_with(
+        &mut self,
+        cwd: &str,
+        servers: &[McpServer],
+    ) -> Result<Session, AcpError> {
+        let servers: Vec<Value> = servers.iter().map(McpServer::to_json).collect();
         let r = self
-            .call("session/new", json!({"cwd": cwd, "mcpServers": []}), None)
+            .call(
+                "session/new",
+                json!({"cwd": cwd, "mcpServers": servers}),
+                None,
+            )
             .await?;
         let id = r
             .get("sessionId")
@@ -661,14 +745,36 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
                 }
                 Incoming::Request { id, method, params } => {
                     let reply = if method == "session/request_permission" {
+                        let mcp = turn
+                            .is_some()
+                            .then(|| grant_mcp(self.mcp_tools.as_deref(), &params))
+                            .flatten();
+                        let granted = turn.as_ref().filter(|_| mcp.is_none()).and_then(|t| {
+                            (t.answer.allowed_ids.len() < MAX_ALLOWED)
+                                .then(|| grant(self.permissions, &params))
+                                .flatten()
+                        });
                         if let Some(t) = turn.as_mut() {
-                            t.answer.denied += 1;
-                            t.answer.trace_denied(&params);
+                            if mcp.is_some() {
+                                t.answer.allowed += 1;
+                                t.answer
+                                    .trace_tool(params.get("toolCall").unwrap_or(&Value::Null));
+                            } else if granted.is_some() {
+                                t.answer.allowed += 1;
+                                let call = params.get("toolCall").unwrap_or(&Value::Null);
+                                t.answer.trace_tool(call);
+                                let id = call.get("toolCallId").and_then(Value::as_str);
+                                t.answer.allowed_ids.push(id.unwrap_or("").to_owned());
+                            } else {
+                                t.answer.denied += 1;
+                                t.answer.trace_denied(&params);
+                            }
                             if let Some(o) = t.observe.as_mut() {
                                 o(&t.answer.steps);
                             }
                         }
-                        json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": deny(&params)}})
+                        let outcome = mcp.or(granted).unwrap_or_else(|| deny(&params));
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}})
                     } else {
                         json!({"jsonrpc": "2.0", "id": id, "error": {"code": METHOD_NOT_FOUND, "message": "not offered by this client"}})
                     };
@@ -700,6 +806,58 @@ fn deny(params: &Value) -> Value {
     }
 }
 
+/// The outcome that grants a permission request when `permissions` allow it: the agent's
+/// "allow once" option; `None` to deny it.
+fn grant(permissions: Permissions, params: &Value) -> Option<Value> {
+    if permissions != Permissions::ReadCommands {
+        return None;
+    }
+    let call = params.get("toolCall")?;
+    if call.get("kind").and_then(Value::as_str) != Some("execute") {
+        return None;
+    }
+    let id = call.get("toolCallId").and_then(Value::as_str)?;
+    if id.is_empty() {
+        return None;
+    }
+    let input = call.get("rawInput")?.as_object()?;
+    // Antigravity asks for this after the sandbox stopped a command: never.
+    if input
+        .get("BypassSandbox")
+        .is_some_and(|b| b != &Value::Bool(false))
+    {
+        return None;
+    }
+    let line = input.get("CommandLine").and_then(Value::as_str)?;
+    if !commands::is_read_only(line) {
+        return None;
+    }
+    allow_once(params)
+}
+
+/// The outcome that grants a call of a tool named with `prefix` (see
+/// [`Client::with_mcp_tools`]): the agent's "allow once" option; `None` otherwise.
+fn grant_mcp(prefix: Option<&str>, params: &Value) -> Option<Value> {
+    let prefix = prefix?;
+    let call = params.get("toolCall")?;
+    let name = call.get("name").and_then(Value::as_str)?;
+    if !name.starts_with(prefix) || name.len() == prefix.len() {
+        return None;
+    }
+    allow_once(params)
+}
+
+fn allow_once(params: &Value) -> Option<Value> {
+    let option = params
+        .get("options")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|o| o.get("kind").and_then(Value::as_str) == Some("allow_once"))?
+        .get("optionId")
+        .and_then(Value::as_str)?;
+    Some(json!({"outcome": "selected", "optionId": option}))
+}
+
 fn is_tool_update(params: &Value) -> bool {
     params
         .pointer("/update/sessionUpdate")
@@ -727,7 +885,12 @@ fn collect(answer: &mut Answer, params: &Value) -> Result<(), AcpError> {
                 answer.tool_calls += 1;
                 answer.after_tools = answer.text.len();
             }
-            if changing && update.get("status").and_then(Value::as_str) == Some("completed") {
+            let id = update.get("toolCallId").and_then(Value::as_str);
+            let allowed = id.is_some_and(|id| answer.allowed_ids.iter().any(|a| a == id));
+            if changing
+                && !allowed
+                && update.get("status").and_then(Value::as_str) == Some("completed")
+            {
                 answer.changed += 1;
             }
             return Ok(());

@@ -317,6 +317,11 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
         on(a.auto_approve)
     );
     println!(
+        "general: {}  claude-tools for explore/plan: {}",
+        on(a.general),
+        on(a.claude_tools)
+    );
+    println!(
         "sign-in: {}{}",
         if a.api_key {
             "Gemini API key"
@@ -364,6 +369,16 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
             more.join(", ")
         );
     }
+    if a.project_files || a.explore || a.plan {
+        println!(
+            "run:     {}",
+            if a.read_commands() {
+                "commands that only read (git log, grep, …), sandboxed, whenever files are read"
+            } else {
+                "no commands"
+            }
+        );
+    }
     println!("compact: {}", chain(a.compact_chain()));
     println!("advisor: {}", chain(a.advisor_chain()));
     println!(
@@ -374,6 +389,12 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
         "plan:    {} (reads the project's files)",
         chain(a.plan_chain())
     );
+    if a.general {
+        println!(
+            "general: the explore models; changes files and runs commands only through Claude \
+             Code's tools, as Claude Code allows"
+        );
+    }
     println!(
         "utility: {} (titles, labels, recaps; never asked about)",
         chain(a.utility_chain())
@@ -426,9 +447,11 @@ fn print_antigravity(s: &Status, r: &AntigravityReport, all: bool) {
         println!(
             "  #{:<4} {:<8} {:<9} {:<20} {:>8} in {:>8} out {:>6.1}s  {}",
             e.id,
-            e.agent
-                .clone()
-                .unwrap_or_else(|| format!("{:?}", e.kind).to_lowercase()),
+            match e.agent.as_deref() {
+                Some(claumaleon_route::offload::GENERAL_AGENT) => "general".to_owned(),
+                Some(a) => a.to_owned(),
+                None => format!("{:?}", e.kind).to_lowercase(),
+            },
             state,
             project,
             tokens(e.tokens.input),
@@ -475,11 +498,14 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 read_dir,
                 forget_read_dir,
                 claude_dirs,
+                read_commands,
                 compact_model,
                 compact_thinking,
                 advisor_model,
                 advisor_thinking,
                 explore,
+                general,
+                claude_tools,
                 explore_model,
                 explore_thinking,
                 compact_fallback_model,
@@ -548,13 +574,21 @@ pub async fn antigravity(paths: &Paths, args: AntigravityArgs) -> Result<()> {
                 Some(_) => None,
                 None => a.claude_dirs,
             };
+            let read_commands = match read_commands.as_deref() {
+                Some("off") => Some(false),
+                Some(_) => None,
+                None => a.read_commands,
+            };
             let settings = claumaleon_route::Antigravity {
                 read_dirs,
                 claude_dirs,
+                read_commands,
                 compact: switch_flag(compact, a.compact),
                 advisor: switch_flag(advisor, a.advisor),
                 explore: switch_flag(explore, a.explore),
                 plan: switch_flag(plan, a.plan),
+                general: switch_flag(general, a.general),
+                claude_tools: switch_flag(claude_tools, a.claude_tools),
                 utility: switch_flag(utility, a.utility),
                 plan_model: choice(plan_model, a.plan_model),
                 plan_thought_level: choice(plan_thinking, a.plan_thought_level),

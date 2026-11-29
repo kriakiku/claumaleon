@@ -603,6 +603,7 @@ impl Emulation {
             workspace: self.pending.info.workspace.clone(),
             model: Some(self.spec.model.clone()),
             prompt,
+            tools: Vec::new(),
         };
         let Some(answer) = pinging(self.offloader.offload(job), tx).await? else {
             return Ok(None);

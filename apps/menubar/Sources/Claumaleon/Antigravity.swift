@@ -15,6 +15,11 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
     /// Claude Code's titles, labels and recaps; never asked about, an answer in the wrong
     /// format goes the usual way.
     var utility = false
+    /// General-purpose subagents, with the Explore models: they change files and run
+    /// commands only through Claude Code's own tools, which Claude Code runs itself.
+    var general = false
+    /// Give Explore and Plan subagents Claude Code's own tools too.
+    var claudeTools = false
     var autoApprove = false
     /// Sign in with the stored Gemini API key instead of the Google account.
     var apiKey = false
@@ -24,6 +29,8 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
     var readDirs: [String] = []
     /// Also `/tmp` and Claude Code's folders; nil: on (crates/route `claude_dirs`).
     var claudeDirs: Bool?
+    /// Run shell commands that only read, sandboxed; nil: on (crates/route `read_commands`).
+    var readCommands: Bool?
     /// Per task; nil: the default (`defaultCompact` / `defaultAdvisor`). A model may be a
     /// `…-latest` alias such as `claude-opus-latest`.
     var compactModel: String?
@@ -68,12 +75,14 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
     static let defaultMinLeft = 15
 
     enum CodingKeys: String, CodingKey {
-        case compact, advisor, explore, plan, utility
+        case compact, advisor, explore, plan, utility, general
+        case claudeTools = "claude_tools"
         case autoApprove = "auto_approve"
         case apiKey = "api_key"
         case projectFiles = "project_files"
         case readDirs = "read_dirs"
         case claudeDirs = "claude_dirs"
+        case readCommands = "read_commands"
         case compactModel = "compact_model"
         case compactThoughtLevel = "compact_thought_level"
         case advisorModel = "advisor_model"
@@ -109,6 +118,7 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         projectFiles = try c.decodeIfPresent(Bool.self, forKey: .projectFiles) ?? false
         readDirs = try c.decodeIfPresent([String].self, forKey: .readDirs) ?? []
         claudeDirs = try c.decodeIfPresent(Bool.self, forKey: .claudeDirs)
+        readCommands = try c.decodeIfPresent(Bool.self, forKey: .readCommands)
         compactModel = try c.decodeIfPresent(String.self, forKey: .compactModel)
         compactThoughtLevel = try c.decodeIfPresent(String.self, forKey: .compactThoughtLevel)
         advisorModel = try c.decodeIfPresent(String.self, forKey: .advisorModel)
@@ -123,6 +133,8 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
         exploreFallbackThoughtLevel = try c.decodeIfPresent(String.self, forKey: .exploreFallbackThoughtLevel)
         plan = try c.decodeIfPresent(Bool.self, forKey: .plan) ?? false
         utility = try c.decodeIfPresent(Bool.self, forKey: .utility) ?? false
+        general = try c.decodeIfPresent(Bool.self, forKey: .general) ?? false
+        claudeTools = try c.decodeIfPresent(Bool.self, forKey: .claudeTools) ?? false
         planModel = try c.decodeIfPresent(String.self, forKey: .planModel)
         planThoughtLevel = try c.decodeIfPresent(String.self, forKey: .planThoughtLevel)
         utilityModel = try c.decodeIfPresent(String.self, forKey: .utilityModel)
@@ -137,12 +149,14 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
     var json: [String: Any] {
         var out: [String: Any] = [
             "compact": compact, "advisor": advisor, "explore": explore, "plan": plan,
-            "utility": utility, "auto_approve": autoApprove,
+            "utility": utility, "general": general, "claude_tools": claudeTools,
+            "auto_approve": autoApprove,
             "api_key": apiKey,
             "project_files": projectFiles,
             "read_dirs": readDirs,
         ]
         if let claudeDirs { out["claude_dirs"] = claudeDirs }
+        if let readCommands { out["read_commands"] = readCommands }
         if let compactModel { out["compact_model"] = compactModel }
         if let compactThoughtLevel { out["compact_thought_level"] = compactThoughtLevel }
         if let advisorModel { out["advisor_model"] = advisorModel }
@@ -168,7 +182,7 @@ struct AntigravitySettings: Codable, Hashable, Sendable {
     }
 
     /// Whether anything is handed over.
-    var on: Bool { compact || advisor || explore || plan || utility }
+    var on: Bool { compact || advisor || explore || plan || utility || general }
 }
 
 struct OffloadTokens: Decodable, Hashable, Sendable {
@@ -460,7 +474,12 @@ struct AntigravityTab: View {
                     Toggle("Approve automatically", isOn: binding(\.autoApprove))
                         .help("Without it, every request waits up to 2 minutes for your approval in the menu")
                     Toggle("Let Antigravity read the project's files", isOn: binding(\.projectFiles))
-                        .help("The agent works in the chat's project directory and may read its files (decision records, docs, code) to check facts. Writing and commands are refused and sandboxed. More of the project reaches Google, and requests take longer.")
+                        .help("The agent works in the chat's project directory and may read its files (decision records, docs, code) to check facts. Writing is refused; commands run only when they just read, sandboxed. More of the project reaches Google, and requests take longer.")
+                    Toggle("Let it run commands that only read", isOn: Binding(
+                        get: { settings.readCommands ?? true },
+                        set: { v in change { $0.readCommands = v ? nil : false } }
+                    ))
+                    .help("Whenever Antigravity reads files it may run shell commands that only read: git log, diff, show, blame, status and grep, ls, find, grep, cat, head, tail, wc. They run sandboxed in the working directory. Commands that write, build, install, use the network or ask to leave the sandbox are always refused.")
                     ReadDirsEditor(settings: settings, change: change)
                     HStack {
                         Picker("Switch models below", selection: minLeftBinding) {
@@ -480,7 +499,7 @@ struct AntigravityTab: View {
                     }
                     Text(settings.projectFiles
                         ? "Refused, expired and failed requests go the usual way. Antigravity sees the "
-                            + "conversation and may read the project's files, never change them or run commands."
+                            + "conversation and may read the project's files, never change them."
                         : "Refused, expired and failed requests go the usual way. Antigravity runs without "
                             + "file or terminal access and sees only the conversation text.")
                         .font(.caption)
@@ -540,6 +559,21 @@ struct AntigravityTab: View {
                     fallbackModel: \.utilityFallbackModel, fallbackLevel: \.utilityFallbackThoughtLevel,
                     fallbackDefaults: AntigravitySettings.defaultUtilityFallback
                 )
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Subagents that change files and run commands. Antigravity reads and searches with its own tools; it edits, writes and runs commands only through Claude Code's own tools, which Claude Code runs with your permission rules, hooks and checkpoints. With the Explore models.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Toggle("Give Explore and Plan Claude Code's tools too", isOn: binding(\.claudeTools))
+                            .help("Handed-over Explore and Plan subagents may also call the tools Claude Code offers them (Bash, LSP, MCP servers, …), run by Claude Code as usual")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(4)
+                } label: {
+                    Toggle(isOn: binding(\.general)) { Text("General-purpose subagents").font(.headline) }
+                        .help("Hand general-purpose subagents to Antigravity")
+                }
             }
         }
         .disabled(!state.running || state.busy)

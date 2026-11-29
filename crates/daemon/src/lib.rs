@@ -34,8 +34,9 @@ pub use chats::{ACTIVE_WITHIN, CACHED_TRANSCRIPTS, Chats, DEFAULT_CHATS, VIEW_BY
 pub use claude::{ClaudeError, ClaudeTarget, MAX_SETTINGS_BYTES};
 pub use limits::{FIRST_READ_WAIT, LIMITS_FRESH, LIMITS_RETRY, LimitReader, Quotas};
 pub use offloads::{
-    APPROVAL_TIMEOUT, Agent, AgentAnswer, AgentLimits, MAX_ENTRIES, MAX_RUNNING, MAX_TRACED,
-    Offloads, Progress, RUN_TIMEOUT, SIGN_IN_TIMEOUT, gemini_key_name,
+    APPROVAL_TIMEOUT, Access, Agent, AgentAnswer, AgentLimits, BRIDGE_IDLE, BRIDGE_TIMEOUT,
+    ClaudeTools, MAX_CALLS_AT_ONCE, MAX_ENTRIES, MAX_RUNNING, MAX_TRACED, Offloads, Progress,
+    RUN_TIMEOUT, SIGN_IN_TIMEOUT, ToolCall, ToolOutcome, gemini_key_name,
 };
 pub use store::{StoreError, load_config, save_config};
 pub use usage::{MAX_RECORDS, RETENTION_MS, UsageLog};

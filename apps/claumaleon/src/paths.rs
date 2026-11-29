@@ -21,6 +21,8 @@ pub struct Paths {
     pub antigravity_workspace: PathBuf,
     /// The control socket.
     pub socket: PathBuf,
+    /// The sockets of the tasks given Claude Code's tools (one each).
+    pub bridges: PathBuf,
     /// The daemon's log when it runs under launchd.
     pub log: PathBuf,
     /// Claude Code's user settings.
@@ -50,6 +52,7 @@ impl Paths {
             config: dir.join("config.toml"),
             ca_cert: dir.join("ca.pem"),
             socket: dir.join("control.sock"),
+            bridges: dir.join("bridges"),
             usage: dir.join("usage.jsonl"),
             antigravity: dir.join("antigravity.json"),
             antigravity_workspace: dir.join("antigravity-workspace"),

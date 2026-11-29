@@ -409,3 +409,100 @@ fn the_trace_is_bounded() {
     assert_eq!(b.steps.len(), MAX_STEPS);
     assert_eq!(b.steps.last(), Some(&Step::Cut));
 }
+
+#[test]
+fn read_only_commands_are_granted_once_and_not_counted_as_changes() {
+    let request = |id: &str, input: Value| {
+        json!({
+            "toolCall": {"toolCallId": id, "kind": "execute", "rawInput": input},
+            "options": [
+                {"optionId": "allow", "kind": "allow_once"},
+                {"optionId": "deny", "kind": "reject_once"},
+            ],
+        })
+    };
+    let log = request("c1", json!({"CommandLine": "git log -5"}));
+    assert_eq!(grant(Permissions::Deny, &log), None);
+    assert_eq!(
+        grant(Permissions::ReadCommands, &log),
+        Some(json!({"outcome": "selected", "optionId": "allow"}))
+    );
+    let bypass = request(
+        "c2",
+        json!({"CommandLine": "git log -5", "BypassSandbox": true}),
+    );
+    assert_eq!(grant(Permissions::ReadCommands, &bypass), None);
+    let unsandboxed = request("c2", json!({"CommandLine": "ls", "BypassSandbox": "yes"}));
+    assert_eq!(grant(Permissions::ReadCommands, &unsandboxed), None);
+    let kept = request("c2", json!({"CommandLine": "ls", "BypassSandbox": false}));
+    assert!(grant(Permissions::ReadCommands, &kept).is_some());
+    let write = request("c3", json!({"CommandLine": "touch x"}));
+    assert_eq!(grant(Permissions::ReadCommands, &write), None);
+    let no_id = request("", json!({"CommandLine": "ls"}));
+    assert_eq!(grant(Permissions::ReadCommands, &no_id), None);
+    let mut edit = log.clone();
+    edit["toolCall"]["kind"] = json!("edit");
+    assert_eq!(grant(Permissions::ReadCommands, &edit), None);
+    let mut always = log.clone();
+    always["options"][0]["kind"] = json!("allow_always");
+    assert_eq!(grant(Permissions::ReadCommands, &always), None);
+
+    let mut a = Answer {
+        allowed_ids: vec!["c1".into()],
+        ..Answer::default()
+    };
+    let up = |id: &str| json!({"update": {"sessionUpdate": "tool_call_update", "toolCallId": id, "kind": "execute", "status": "completed"}});
+    collect(&mut a, &up("c1")).unwrap();
+    assert_eq!(a.changed, 0, "the granted command");
+    collect(&mut a, &up("c9")).unwrap();
+    assert_eq!(a.changed, 1, "one nobody allowed");
+}
+
+#[test]
+fn calls_of_the_offered_mcp_tools_are_granted_once() {
+    let request = |name: &str| {
+        json!({
+            "toolCall": {"toolCallId": "c1", "kind": "other", "name": name, "args": {}},
+            "options": [
+                {"optionId": "allow", "kind": "allow_once"},
+                {"optionId": "deny", "kind": "reject_once"},
+            ],
+        })
+    };
+    let edit = request("mcp_claude_Edit");
+    assert_eq!(grant_mcp(None, &edit), None);
+    assert_eq!(
+        grant_mcp(Some("mcp_claude_"), &edit),
+        Some(json!({"outcome": "selected", "optionId": "allow"}))
+    );
+    assert_eq!(
+        grant_mcp(Some("mcp_claude_"), &request("mcp_other_Edit")),
+        None
+    );
+    assert_eq!(
+        grant_mcp(Some("mcp_claude_"), &request("mcp_claude_")),
+        None
+    );
+    assert_eq!(
+        grant_mcp(Some("mcp_claude_"), &json!({"toolCall": {}})),
+        None
+    );
+    let mut always = edit.clone();
+    always["options"][0]["kind"] = json!("allow_always");
+    assert_eq!(grant_mcp(Some("mcp_claude_"), &always), None);
+}
+
+#[test]
+fn mcp_servers_are_offered_as_the_agent_wants_them() {
+    let server = McpServer {
+        name: "claude".into(),
+        command: "/bin/claumaleon".into(),
+        args: vec!["mcp".into()],
+        env: vec![("CLAUMALEON_BRIDGE".into(), "/tmp/s".into())],
+    };
+    assert_eq!(
+        server.to_json(),
+        json!({"name": "claude", "command": "/bin/claumaleon", "args": ["mcp"],
+               "env": [{"name": "CLAUMALEON_BRIDGE", "value": "/tmp/s"}]})
+    );
+}

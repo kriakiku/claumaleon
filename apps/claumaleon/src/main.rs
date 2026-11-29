@@ -5,6 +5,7 @@
 //! control socket, for people who prefer a terminal to the menu bar.
 
 mod agent;
+mod bridge;
 mod client;
 mod limits;
 mod paths;
@@ -77,6 +78,9 @@ enum Command {
         #[arg(long)]
         limit: Option<u32>,
     },
+    /// Pipe stdio to a task's socket: the MCP server Antigravity runs for Claude Code's tools.
+    #[command(hide = true)]
+    Bridge,
     /// Token usage and estimated cost by provider, model, kind of task and chat.
     Usage {
         /// The period, in hours back from now.
@@ -109,6 +113,14 @@ struct AntigravitySet {
     /// Hand Plan subagents over; they always read the project's files: `on` or `off`.
     #[arg(long, value_parser = ["on", "off"])]
     plan: Option<String>,
+    /// Hand general-purpose subagents over, with the Explore models: they change files and
+    /// run commands only through Claude Code's own tools, which Claude Code runs with its
+    /// permission rules and hooks: `on` or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    general: Option<String>,
+    /// Give handed-over Explore and Plan subagents Claude Code's own tools too: `on` or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    claude_tools: Option<String>,
     /// Hand Claude Code's titles, labels and recaps over (never asked about; an answer in
     /// the wrong format goes the usual way): `on` or `off`.
     #[arg(long, value_parser = ["on", "off"])]
@@ -132,6 +144,10 @@ struct AntigravitySet {
     /// skills, …) whenever it reads files: `on` (the default) or `off`.
     #[arg(long, value_parser = ["on", "off"])]
     claude_dirs: Option<String>,
+    /// Let Antigravity run shell commands that only read (git log/diff/show/blame, grep,
+    /// find, …), sandboxed, whenever it reads files: `on` (the default) or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    read_commands: Option<String>,
     /// The model compaction prefers (see `probe --all`), or a `…-latest` alias such as
     /// `gemini-neon-latest`; `default` for claude-opus-latest.
     #[arg(long)]
@@ -314,6 +330,9 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    if matches!(cli.command, Command::Bridge) {
+        return runtime.block_on(bridge::pipe());
+    }
     let paths = paths::Paths::resolve()?;
     runtime.block_on(async move {
         match cli.command {
@@ -335,6 +354,7 @@ fn main() -> Result<()> {
                 agent,
                 limit,
             } => client::chats(&paths, session, agent, limit).await,
+            Command::Bridge => bridge::pipe().await,
         }
     })
 }
