@@ -42,6 +42,7 @@ Guarantees: every target names an existing provider; provider ids are `[a-z0-9-]
 - `credential(headers)`: `Subscription` when an `Authorization` bearer token starts with `sk-ant-oat`.
 - `is_inference(method, path)`: `POST /v1/messages` and below.
 - `request_model(body)`, `resolve(config, model)`: the target of a request.
+- Message Threads (`message-threads-2026-08-12`): a threaded request (`thread` object, `is_threaded`) carries only the messages after the previous one; Anthropic keeps the rest. `threads_refusal()` is the error message the proxy answers with when the whole conversation is needed; it names the beta and `anthropic-beta`, which is what makes Claude Code drop the beta for the session and resend the request whole.
 - `strip_client_betas(headers)`: removes `claude-code-*`, for API-key requests that stay with Anthropic.
 - `route(provider, key, path_and_query, headers, body) -> Routed`: drops `Authorization`, `x-api-key`, `Cookie`, `Proxy-Authorization`, `Host` and framing headers; sets the key (marked sensitive); filters `anthropic-beta` (`claude-code-*`, `oauth-*`, `drop_betas`); removes `metadata.user_id`, `data_flow`, `diagnostics`, the dropped tools and their history blocks (an emptied message gets a `"."` text block); applies the model rename. Refuses (`RouteError`) bodies over `MAX_BODY_BYTES`, compressed bodies, bodies that are not a JSON object, keys that are not one visible-ASCII header value, and paths that do not make a URL.
 

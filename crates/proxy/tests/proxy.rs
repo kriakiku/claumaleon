@@ -222,6 +222,38 @@ async fn missing_key_fails_closed() {
     assert!(s.seen.lock().unwrap().is_empty(), "nothing was forwarded");
 }
 
+fn threaded_request(client: &reqwest::Client) -> reqwest::RequestBuilder {
+    let body = serde_json::json!({
+        "model": "claude-opus-5-5",
+        "metadata": {"user_id": "account-1"},
+        "thread": {"type": "continue", "previous_message_id": "msg_1"},
+        "messages": [{"role": "user", "content": "go on"}],
+    });
+    client
+        .post("https://api.anthropic.com/v1/messages?beta=true")
+        .header("authorization", "Bearer sk-ant-oat01-test")
+        .header(
+            "anthropic-beta",
+            "claude-code-20250219,oauth-2025-04-20,message-threads-2026-08-12",
+        )
+        .header("content-type", "application/json")
+        .body(body.to_string())
+}
+
+#[tokio::test]
+async fn threads_are_refused_when_a_provider_answers() {
+    let s = setup("relay").await;
+    put_key(&s).await;
+    let res = threaded_request(&s.client).send().await.unwrap();
+    assert_eq!(res.status(), 400);
+    let body: serde_json::Value = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("anthropic-beta"), "{message}");
+    assert!(message.contains("message-threads-2026-08-12"), "{message}");
+    assert!(s.seen.lock().unwrap().is_empty(), "nothing was forwarded");
+}
+
 #[tokio::test]
 async fn unreadable_bodies_fail_closed() {
     let s = setup("relay").await;

@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use claumaleon_route::offload::{AnswerUsage, compact_prompt, message, message_events};
 use claumaleon_route::{
-    ANTHROPIC_HOST, Credential, MAX_BODY_BYTES, ProviderId, RouteError, Target, credential,
-    emulate_advisor, is_inference, resolve, route, strip_client_betas,
+    ANTHROPIC_HOST, Config, Credential, MAX_BODY_BYTES, ProviderId, RouteError, Target, credential,
+    emulate_advisor, is_inference, resolve, route, strip_client_betas, threads_refusal,
 };
 use claumaleon_secrets::SecretStore;
 use claumaleon_usage::{RequestInfo, TaskKind, describe};
@@ -51,6 +51,30 @@ impl Refusal {
 }
 
 /// An error in the shape of an Anthropic API error, so Claude Code shows the message.
+/// Whether requests must carry the whole conversation: a provider or Antigravity never saw
+/// what a Message Thread leaves out (only Anthropic keeps it).
+fn needs_whole_requests(config: &Config, info: &RequestInfo) -> bool {
+    config.antigravity.compact
+        || config.antigravity.advisor
+        || matches!(resolve(config, info.model.as_deref()), Target::Provider(_))
+}
+
+/// The 400 after which Claude Code drops the Message Threads beta for the session and sends
+/// the request again with every message.
+fn threads_refused() -> Response<Body> {
+    let body = serde_json::json!({
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": threads_refusal()},
+    });
+    let mut res = Response::new(Body::from(body.to_string()));
+    *res.status_mut() = StatusCode::BAD_REQUEST;
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    res
+}
+
 pub(crate) fn error_response(status: StatusCode, message: &str) -> Response<Body> {
     let body = serde_json::json!({
         "type": "error",
@@ -190,6 +214,10 @@ impl Handler {
             })?
             .to_bytes();
         let info = describe(&parts.headers, &bytes);
+        if accounted && info.threaded && needs_whole_requests(&config, &info) {
+            tracing::info!("a Message Thread request; Claude Code is asked to send it whole");
+            return Ok(threads_refused().into());
+        }
         if accounted
             && info.kind == TaskKind::Compact
             && config.antigravity.compact

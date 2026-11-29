@@ -42,6 +42,8 @@ pub struct RequestInfo {
     pub kind: TaskKind,
     /// Whether the response streams.
     pub stream: bool,
+    /// Whether it uses a Message Thread, so it may carry only the latest messages.
+    pub threaded: bool,
 }
 
 /// Reads a Messages request: the session from the `x-claude-code-session-id` header or
@@ -66,9 +68,11 @@ pub fn describe(headers: &HeaderMap, body: &[u8]) -> RequestInfo {
         .get("tools")
         .and_then(Value::as_array)
         .is_some_and(|t| !t.is_empty());
+    let threaded = claumaleon_route::is_threaded(&v);
     let kind = if claumaleon_route::offload::is_compact(&v) {
         TaskKind::Compact
-    } else if !has_tools {
+    } else if !has_tools && !threaded {
+        // A thread's continuation leaves the tools out: Anthropic kept them.
         TaskKind::Utility
     } else if is_subagent(&system) {
         TaskKind::Subagent
@@ -81,9 +85,10 @@ pub fn describe(headers: &HeaderMap, body: &[u8]) -> RequestInfo {
             .and_then(Value::as_str)
             .map(|m| m.chars().take(128).collect()),
         session,
-        project: project_of(&system),
+        project: environment(v.get("messages")).or_else(|| project_of(&system)),
         kind,
         stream: v.get("stream").and_then(Value::as_bool) == Some(true),
+        threaded,
     }
 }
 
@@ -125,12 +130,24 @@ fn is_subagent(system: &str) -> bool {
     .any(|m| system.contains(m))
 }
 
+/// The working directory the latest `system`-role message names: newer Claude Code versions
+/// send the environment (and its updates, "… (was /old)") as such messages, not in `system`.
+fn environment(messages: Option<&Value>) -> Option<String> {
+    messages?
+        .as_array()?
+        .iter()
+        .rev()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+        .find_map(|m| project_of(&system_text(m.get("content"))))
+}
+
 fn project_of(system: &str) -> Option<String> {
     const MARK: &str = "working directory:";
     let lower = system.to_ascii_lowercase();
     let at = lower.find(MARK)? + MARK.len();
     let rest = system.get(at..)?;
     let line = rest.lines().next()?.trim();
+    let line = line.split(" (was ").next().unwrap_or(line).trim_end();
     (!line.is_empty() && line.len() <= MAX_PROJECT && line.starts_with('/'))
         .then(|| line.to_owned())
 }
@@ -163,8 +180,32 @@ mod tests {
                 project: Some("/Users/me/proj".into()),
                 kind: TaskKind::Main,
                 stream: true,
+                threaded: false,
             }
         );
+    }
+
+    #[test]
+    fn newer_versions_name_the_project_in_system_messages() {
+        let i = d(&json!({
+            "system": [{"type": "text", "text": "You are Claude Code."}],
+            "tools": [{"name": "Bash"}],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": "# Environment\n - Primary working directory: /Users/me/app/sub\n - Is a git repository: false"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "system", "content": [{"type": "text", "text": "# Environment update\n - Primary working directory: /Users/me/app (was /Users/me/app/sub)"}]},
+            ],
+        }));
+        assert_eq!(i.project.as_deref(), Some("/Users/me/app"));
+        assert_eq!(i.kind, TaskKind::Main);
+
+        let continued = d(&json!({
+            "thread": {"type": "continue", "previous_message_id": "msg_1"},
+            "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x"}]}],
+        }));
+        assert!(continued.threaded);
+        assert_eq!(continued.kind, TaskKind::Main, "not a background call");
     }
 
     #[test]

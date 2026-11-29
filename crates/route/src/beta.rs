@@ -1,5 +1,26 @@
 //! The `anthropic-beta` header: a comma-separated list of feature tokens.
 
+use serde_json::Value;
+
+/// The beta of Anthropic's Message Threads: a request with `"thread": {"type": "continue",
+/// "previous_message_id": …}` carries only the new messages (often no system prompt or tools)
+/// and Anthropic adds the rest it kept. Nothing else keeps that history.
+pub const MESSAGE_THREADS_BETA: &str = "message-threads-2026-08-12";
+
+/// Whether a Messages request (parsed) uses a Message Thread (`create` or `continue`).
+pub fn is_threaded(request: &Value) -> bool {
+    request.get("thread").is_some_and(Value::is_object)
+}
+
+/// The error message that makes Claude Code stop threading for the session and send the
+/// request again whole: it drops the beta when a 400 names it next to `anthropic-beta`.
+pub fn threads_refusal() -> String {
+    format!(
+        "anthropic-beta {MESSAGE_THREADS_BETA} is not supported here: claumaleon sends this \
+         chat to a provider or Antigravity, which need the whole conversation in each request"
+    )
+}
+
 /// Whether `token` is the `claude-code-<digits>` beta that tells the API the
 /// request came from Claude Code.
 pub fn is_claude_code_beta(token: &str) -> bool {
@@ -29,6 +50,19 @@ pub fn filter_betas<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threads() {
+        use serde_json::json;
+        assert!(is_threaded(
+            &json!({"thread": {"type": "continue", "previous_message_id": "m"}})
+        ));
+        assert!(is_threaded(&json!({"thread": {"type": "create"}})));
+        assert!(!is_threaded(&json!({"thread": null})));
+        assert!(!is_threaded(&json!({"messages": []})));
+        let m = threads_refusal();
+        assert!(m.contains(MESSAGE_THREADS_BETA) && m.contains("anthropic-beta"));
+    }
     use proptest::prelude::*;
 
     #[test]

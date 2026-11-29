@@ -15,7 +15,9 @@ pub mod offload;
 mod rewrite;
 pub mod sse;
 
-pub use beta::{filter_betas, is_claude_code_beta};
+pub use beta::{
+    MESSAGE_THREADS_BETA, filter_betas, is_claude_code_beta, is_threaded, threads_refusal,
+};
 pub use config::{
     AdvisorMode, Antigravity, AuthScheme, Config, ConfigError, DEFAULT_ADVISOR, DEFAULT_COMPACT,
     MAX_CONFIG_BYTES, MAX_LIST, MAX_MODEL_RENAMES, MAX_PRICE_PERCENT, MAX_PROVIDER_ID,
