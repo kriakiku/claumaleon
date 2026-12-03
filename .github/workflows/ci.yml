@@ -1,5 +1,7 @@
 # From dojo's templates/ci.yml. Departures (docs/DECISIONS.md): macOS runners, since the Keychain
 # secret store and the menu bar app only build there; an app job that builds the bundle.
+# Siblings are checked out at the commits pinned in siblings.toml (`dojo siblings bump`, then `dojo sync`);
+# the 23:02 schedule is the canary that builds against their default branches instead (dojo check DEP-PINS).
 name: CI
 
 on:
@@ -8,6 +10,7 @@ on:
   pull_request:
   schedule:
     - cron: "41 2 * * *"
+    - cron: '23 2 * * *'
   workflow_dispatch:
     inputs:
       seconds:
@@ -32,7 +35,7 @@ defaults:
 jobs:
   check:
     name: mise run check
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' || github.event.schedule == '23 2 * * *'
     runs-on: macos-26
     permissions:
       contents: read
@@ -42,9 +45,14 @@ jobs:
         with:
           path: claumaleon
           persist-credentials: false
+      - id: siblings
+        env:
+          SIBLINGS: ${{ github.event_name == 'schedule' && 'head' || 'pinned' }}
+        run: bash ./scripts/siblings-refs.sh >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: peleda-app/dojo
+          ref: ${{ steps.siblings.outputs.dojo }}
           path: dojo
           persist-credentials: false
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
@@ -105,7 +113,7 @@ jobs:
 
   fuzz:
     name: Fuzz
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '41 2 * * *' || github.event_name == 'workflow_dispatch'
     runs-on: macos-26
     permissions:
       contents: read
