@@ -1,6 +1,7 @@
 //! Reads the subscriptions' limits: Anthropic's usage endpoint for the Claude subscription,
 //! `agy -p /usage` for Antigravity.
 
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use claumaleon_secrets::Secret;
 use claumaleon_usage::{Limit, MAX_LIMITS_BYTES, antigravity_limits, claude_limits_from_usage};
 use tokio::process::Command;
 
-use crate::agent::find_agy;
+use crate::agent::{find_agy, one_sign_in_read, signed_in};
 
 /// The endpoint Claude Code's `/usage` reads, on the host the proxy already serves.
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -21,6 +22,24 @@ const OAUTH_BETA: &str = "oauth-2025-04-20";
 
 /// How long one read may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The `PATH` of `agy -p`: one with no `open` in it. Signed out, print mode starts a browser
+/// sign-in with `open`; without one it only waits, and the read times out.
+const NO_BROWSER_PATH: &str = "/var/empty";
+
+/// `agy -p /usage` at `path`, in `dir`: no Gemini API key, no way to open a browser.
+fn usage_command(path: &Path, dir: &Path) -> Command {
+    let mut command = Command::new(path);
+    command
+        .args(["-p", "/usage", "--output-format", "json"])
+        .env_remove("GEMINI_API_KEY")
+        .env("PATH", NO_BROWSER_PATH)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
 
 /// Reads the limits over the network and through `agy`.
 pub struct Reader {
@@ -93,23 +112,39 @@ impl LimitReader for Reader {
         }
         let path = find_agy()
             .ok_or("agy not found: install Gemini.app (it bundles the Antigravity CLI)")?;
-        let run = Command::new(&path)
-            .args(["-p", "/usage", "--output-format", "json"])
-            .env_remove("GEMINI_API_KEY")
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output();
-        let out = tokio::time::timeout(READ_TIMEOUT, run)
+        let dir = std::env::temp_dir();
+        let read = async {
+            let _one = one_sign_in_read().await;
+            if !signed_in(&path, &dir).await? {
+                return Err("Antigravity is not signed in".to_owned());
+            }
+            usage_command(&path, &dir)
+                .output()
+                .await
+                .map_err(|e| format!("cannot start {}: {e}", path.display()))
+        };
+        let out = tokio::time::timeout(READ_TIMEOUT, read)
             .await
-            .map_err(|_| "agy did not answer in time".to_owned())?
-            .map_err(|e| format!("cannot start {}: {e}", path.display()))?;
+            .map_err(|_| "agy did not answer in time".to_owned())??;
         if !out.status.success() {
             return Err("agy /usage failed; is Antigravity signed in?".to_owned());
         }
         antigravity_limits(&out.stdout).ok_or_else(|| {
             "agy /usage answered without limits; is Antigravity signed in?".to_owned()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_usage_read_cannot_open_a_browser() {
+        let command = usage_command(Path::new("/bin/agy"), Path::new("/tmp"));
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        assert!(envs.contains(&("PATH".as_ref(), Some(NO_BROWSER_PATH.as_ref()))));
+        assert!(envs.contains(&("GEMINI_API_KEY".as_ref(), None)));
+        assert!(!Path::new(NO_BROWSER_PATH).join("open").exists());
     }
 }

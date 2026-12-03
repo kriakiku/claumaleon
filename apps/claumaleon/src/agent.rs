@@ -23,6 +23,19 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 /// How long a probe may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// How long a task waits before starting agy again when it took itself for signed out.
+const SIGNED_OUT_RETRY: Duration = Duration::from_secs(3);
+
+/// Held while an `agy` reads its sign-in: several starting together sometimes fail to read
+/// the token from the Keychain and take themselves for signed out.
+static SIGN_IN_READS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Waits until no other `agy` started here is reading its sign-in; hold the guard until the
+/// new one has opened its session or answered.
+pub(crate) async fn one_sign_in_read() -> tokio::sync::MutexGuard<'static, ()> {
+    SIGN_IN_READS.lock().await
+}
+
 /// Where `agy` is looked for before `PATH` (launchd gives the daemon a short `PATH`).
 const KNOWN: &[&str] = &[
     "/Applications/Gemini.app/Contents/Helpers/agy",
@@ -105,6 +118,106 @@ fn explain(e: &AcpError) -> String {
 
 fn needs_sign_in(e: &AcpError) -> bool {
     matches!(e, AcpError::Remote { code, .. } if *code == AUTH_REQUIRED)
+}
+
+/// Why an agent could not be started and given a session.
+enum OpenError {
+    /// The agent answered with an error (`auth_required` when it took itself for signed out).
+    Agent(AcpError),
+    /// It could not be started or set up.
+    Start(String),
+}
+
+impl OpenError {
+    fn signed_out(&self) -> bool {
+        matches!(self, Self::Agent(e) if needs_sign_in(e))
+    }
+
+    fn explain(self) -> String {
+        match self {
+            Self::Agent(e) => explain(&e),
+            Self::Start(e) => e,
+        }
+    }
+}
+
+/// Runs `attempt`, and once more after `wait` when it found agy signed out.
+async fn twice_if_signed_out<T, F, Fut>(wait: Duration, mut attempt: F) -> Result<T, OpenError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, OpenError>>,
+{
+    match attempt().await {
+        Err(e) if e.signed_out() => {
+            tracing::warn!("agy took itself for signed out; trying once more");
+            tokio::time::sleep(wait).await;
+            attempt().await
+        }
+        done => done,
+    }
+}
+
+/// Whether the `agy` at `path` is signed in with Google, asked over ACP in `cwd`, which never
+/// opens a browser; the caller holds [`one_sign_in_read`].
+pub(crate) async fn signed_in(path: &Path, cwd: &Path) -> Result<bool, String> {
+    let cwd_str = cwd.to_str().ok_or("the directory is not UTF-8")?;
+    let mut agent = spawn(path, None, cwd, false, &[])?;
+    let c = &mut agent.client;
+    c.initialize().await.map_err(|e| explain(&e))?;
+    match c.new_session(cwd_str).await {
+        Ok(s) => {
+            let _ = c.close(&s.id).await;
+            Ok(true)
+        }
+        Err(e) if needs_sign_in(&e) => Ok(false),
+        Err(e) => Err(explain(&e)),
+    }
+}
+
+/// Starts `agy acp` at `path` in `dir`, sandboxed when asked, signed in with `key` when given;
+/// `read_dirs` join its workspace (`--add-dir`).
+fn spawn(
+    path: &Path,
+    key: Option<&str>,
+    dir: &Path,
+    sandbox: bool,
+    read_dirs: &[PathBuf],
+) -> Result<Running, String> {
+    let mut command = Command::new(path);
+    // The key reaches only the child; it is never logged.
+    if let Some(key) = key {
+        command.env("GEMINI_API_KEY", key);
+    } else {
+        command.env_remove("GEMINI_API_KEY");
+    }
+    command.arg("acp");
+    // The user's global git config may include files the sandbox keeps the agent's
+    // commands from reading (an identity under ~/.config), and then every `git log`
+    // fails; reading needs none of it.
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    if sandbox {
+        // Terminal restrictions on top of the denied permissions.
+        command.arg("--sandbox");
+    }
+    for dir in read_dirs {
+        command.arg("--add-dir").arg(dir);
+    }
+    let mut child = command
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", path.display()))?;
+    let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
+        return Err("agy started without pipes".to_owned());
+    };
+    Ok(Running {
+        client: Client::new(stdout, stdin),
+        _child: child,
+        path: path.to_owned(),
+    })
 }
 
 fn choices(session: &Session, id: &str) -> Vec<AgentChoice> {
@@ -218,41 +331,13 @@ impl AgyAgent {
     ) -> Result<Running, String> {
         let path = find_agy()
             .ok_or("agy not found: install Gemini.app (it bundles the Antigravity CLI)")?;
-        let mut command = Command::new(&path);
-        // The key reaches only the child; it is never logged.
-        if let Some(key) = key {
-            command.env("GEMINI_API_KEY", key);
-        } else {
-            command.env_remove("GEMINI_API_KEY");
-        }
-        command.arg("acp");
-        // The user's global git config may include files the sandbox keeps the agent's
-        // commands from reading (an identity under ~/.config), and then every `git log`
-        // fails; reading needs none of it.
-        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
-        if task_dir.is_some() {
-            // Terminal restrictions on top of the denied permissions.
-            command.arg("--sandbox");
-        }
-        for dir in read_dirs {
-            command.arg("--add-dir").arg(dir);
-        }
-        let mut child = command
-            .current_dir(task_dir.unwrap_or(&self.workspace))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", path.display()))?;
-        let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
-            return Err("agy started without pipes".to_owned());
-        };
-        Ok(Running {
-            client: Client::new(stdout, stdin),
-            _child: child,
-            path,
-        })
+        spawn(
+            &path,
+            key,
+            task_dir.unwrap_or(&self.workspace),
+            task_dir.is_some(),
+            read_dirs,
+        )
     }
 
     async fn answer(
@@ -270,20 +355,24 @@ impl AgyAgent {
             .as_ref()
             .map(|c| crate::bridge::listen(&self.bridges, c.tools.clone(), c.calls.clone()))
             .transpose()?;
-        let (mut agent, cwd) = self
-            .connect(
-                project,
-                &access.read_dirs,
-                bridge.as_ref().map(|_| crate::bridge::tool_prefix()),
-                settings,
-            )
-            .await?;
-        let c = &mut agent.client;
         let servers: Vec<_> = bridge.iter().map(|b| b.server.clone()).collect();
-        let session = c
-            .new_session_with(&cwd, &servers)
-            .await
-            .map_err(|e| explain(&e))?;
+        let mcp_tools = bridge.as_ref().map(|_| crate::bridge::tool_prefix());
+        let (mut agent, session) = twice_if_signed_out(SIGNED_OUT_RETRY, || async {
+            let _one = one_sign_in_read().await;
+            let (mut agent, cwd) = self
+                .connect(project, &access.read_dirs, mcp_tools.clone(), settings)
+                .await
+                .map_err(OpenError::Start)?;
+            let session = agent
+                .client
+                .new_session_with(&cwd, &servers)
+                .await
+                .map_err(OpenError::Agent)?;
+            Ok((agent, session))
+        })
+        .await
+        .map_err(OpenError::explain)?;
+        let c = &mut agent.client;
         let offered = choices(&session, "model");
         let model = models::resolve(&task.model, offered.iter().map(|m| m.value.as_str()))
             .ok_or_else(|| format!("Antigravity offers no model for {}", task.model))?;
@@ -382,6 +471,7 @@ impl AgyAgent {
     async fn look(&self, settings: &Antigravity) -> Result<AgentState, String> {
         let cwd = self.workspace()?;
         let key = self.key(settings).await?;
+        let one = one_sign_in_read().await;
         let mut agent = self.start(key.as_deref().map(String::as_str), None, &[])?;
         let c = &mut agent.client;
         let info = c.initialize().await.map_err(|e| explain(&e))?;
@@ -395,7 +485,9 @@ impl AgyAgent {
                 .await
                 .map_err(|e| format!("the Gemini API key: {}", explain(&e)))?;
         }
-        let session = match c.new_session(&cwd).await {
+        let opened = c.new_session(&cwd).await;
+        drop(one);
+        let session = match opened {
             Ok(s) => s,
             Err(e) if needs_sign_in(&e) => {
                 state.signed_in = Some(false);
@@ -499,6 +591,52 @@ mod tests {
             paths: Vec::new(),
             denied,
         }
+    }
+
+    fn signed_out() -> OpenError {
+        OpenError::Agent(AcpError::Remote {
+            code: AUTH_REQUIRED,
+            message: "auth required".into(),
+        })
+    }
+
+    async fn attempts(answers: Vec<Result<u8, OpenError>>) -> (Result<u8, String>, usize) {
+        let answers = std::sync::Mutex::new(answers.into_iter());
+        let tried = std::sync::atomic::AtomicUsize::new(0);
+        let got = twice_if_signed_out(Duration::ZERO, || async {
+            tried.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answers.lock().unwrap().next().unwrap()
+        })
+        .await;
+        (got.map_err(OpenError::explain), tried.into_inner())
+    }
+
+    #[tokio::test]
+    async fn an_agent_signed_out_once_is_started_again() {
+        assert_eq!(attempts(vec![Err(signed_out()), Ok(7)]).await, (Ok(7), 2));
+    }
+
+    #[tokio::test]
+    async fn an_agent_signed_out_twice_is_given_up() {
+        let (got, tried) = attempts(vec![Err(signed_out()), Err(signed_out()), Ok(7)]).await;
+        assert_eq!(
+            (got.unwrap_err().as_str(), tried),
+            ("not signed in to Antigravity", 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn other_failures_are_not_retried() {
+        let start = Err(OpenError::Start("agy not found".into()));
+        assert_eq!(
+            attempts(vec![start, Ok(7)]).await,
+            (Err("agy not found".into()), 1)
+        );
+        let refused = Err(OpenError::Agent(AcpError::Remote {
+            code: -32603,
+            message: "internal".into(),
+        }));
+        assert_eq!(attempts(vec![refused, Ok(7)]).await.1, 1);
     }
 
     #[test]
