@@ -45,8 +45,9 @@ pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the agent may work on one task.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(240);
 
-/// How long the agent may work on a read-only subagent's task: searching takes longer, and
-/// with the approval it stays within the ten minutes Claude Code waits for a response.
+/// How long the agent may work on a read-only subagent's task or an advisor reading project
+/// files: searching takes longer, and with the approval it stays within the ten minutes
+/// Claude Code waits for a response.
 pub const EXPLORE_TIMEOUT: Duration = Duration::from_secs(420);
 
 /// How long the agent may work on a subagent that calls Claude Code's tools, waiting for
@@ -454,8 +455,11 @@ impl Offloads {
         let Some(path) = self.inner.path.clone() else {
             return;
         };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
+        handle.spawn_blocking(move || {
             let _writing = this.inner.writing.lock().unwrap_or_else(|p| p.into_inner());
             let bytes = serde_json::to_vec(&this.lock().entries).unwrap_or_default();
             let tmp = path.with_extension("json.tmp");
@@ -659,6 +663,7 @@ impl Offloader for Offloads {
         // Background requests are never asked about: turning them on is the approval, and a
         // title waiting minutes for a click would be worse than none.
         let (id, waiter) = self.admit(&job, settings.auto_approve || utility);
+        let mut guard = CancelGuard::new(self.clone(), id);
         if fallback.is_some() {
             tracing::info!(id, model = %task.model, ?fallback, "falling back");
             if let Some(e) = self.lock().entries.iter_mut().find(|e| e.id == id) {
@@ -684,13 +689,17 @@ impl Offloader for Offloads {
                 }
             });
             if state != OffloadState::Running {
+                guard.disarm();
                 tracing::info!(id, ?state, "handed-over request goes the usual way");
                 return None;
             }
         }
 
         if job.kind != TaskKind::Subagent || job.tools.is_empty() {
-            return self.clone().work(job, settings, task, id, None).await;
+            return self
+                .clone()
+                .work(job, settings, task, id, None, guard)
+                .await;
         }
         // The agent works in the background; each of its calls of Claude Code's tools ends
         // this response, and Claude Code's next request brings the results ([`resume`]).
@@ -700,7 +709,10 @@ impl Offloader for Offloads {
             calls: calls_tx,
         };
         let model = task.model.clone();
-        let work = tokio::spawn(self.clone().work(job, settings, task, id, Some(claude)));
+        let work = tokio::spawn(
+            self.clone()
+                .work(job, settings, task, id, Some(claude), guard),
+        );
         let live = Live {
             token: format!("{id}t{:x}", crate::now_ms()),
             id,
@@ -767,6 +779,60 @@ struct Live {
     turn: u64,
 }
 
+struct CancelGuard {
+    offloads: Offloads,
+    id: u64,
+    started: Option<Instant>,
+    armed: bool,
+}
+
+impl CancelGuard {
+    fn new(offloads: Offloads, id: u64) -> Self {
+        Self {
+            offloads,
+            id,
+            started: None,
+            armed: true,
+        }
+    }
+
+    fn started(&mut self, at: Instant) {
+        self.started = Some(at);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let duration_ms = self.started.map_or(0, |s| millis(s.elapsed()));
+        let mut changed = false;
+        {
+            let mut s = self.offloads.lock();
+            s.waiters.remove(&self.id);
+            if let Some(e) = s.entries.iter_mut().find(|e| e.id == self.id)
+                && matches!(e.state, OffloadState::Pending | OffloadState::Running)
+            {
+                e.state = OffloadState::Failed;
+                if duration_ms > 0 {
+                    e.duration_ms = duration_ms;
+                }
+                e.error = Some("cancelled: the client disconnected".to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            tracing::warn!(id = self.id, "antigravity request cancelled by client");
+            self.offloads.save();
+        }
+    }
+}
+
 impl Offloads {
     /// Runs the admitted task `id` with `task`'s model and gives its answer, or `None` when it
     /// failed (the entry says why). With `claude`, the agent may call Claude Code's tools.
@@ -777,6 +843,7 @@ impl Offloads {
         task: TaskModel,
         id: u64,
         claude: Option<ClaudeTools>,
+        mut guard: CancelGuard,
     ) -> Option<OffloadAnswer> {
         let explore = job.kind == TaskKind::Subagent;
         let explore_dir = if explore {
@@ -792,6 +859,7 @@ impl Offloads {
         };
         let _turn = pool.acquire().await.ok()?;
         let started = Instant::now();
+        guard.started(started);
         // Compaction and the advisor read where the whole conversation worked: a chat that
         // moved between checkouts talks about all of them.
         let project = explore_dir.or_else(|| {
@@ -806,7 +874,7 @@ impl Offloads {
         });
         let timeout = if claude.is_some() {
             BRIDGE_TIMEOUT
-        } else if explore {
+        } else if explore || (job.kind == TaskKind::Advisor && project.is_some()) {
             EXPLORE_TIMEOUT
         } else if utility {
             UTILITY_TIMEOUT
@@ -890,6 +958,7 @@ impl Offloads {
             Err(_) => Err(format!("no answer within {} seconds", timeout.as_secs())),
         };
         let duration_ms = millis(started.elapsed());
+        guard.disarm();
         match outcome {
             Ok(answer) => {
                 self.update(id, |e| {
@@ -931,11 +1000,11 @@ impl Offloads {
             done = &mut live.work => return done.ok().flatten(),
             call = live.calls.recv() => call,
             () = tokio::time::sleep(EXPLORE_TIMEOUT) => {
-                live.work.abort();
                 self.fail(live.id, format!(
                     "no answer and no tool call within {} seconds",
                     EXPLORE_TIMEOUT.as_secs()
                 ));
+                live.work.abort();
                 return None;
             }
         };
@@ -996,7 +1065,6 @@ impl Offloads {
         };
         // A run that ended meanwhile (the agent gave up waiting) has written its outcome.
         if let Some(live) = live.filter(|l| !l.work.is_finished()) {
-            live.work.abort();
             self.fail(
                 live.id,
                 format!(
@@ -1004,6 +1072,7 @@ impl Offloads {
                     BRIDGE_IDLE.as_secs() / 60
                 ),
             );
+            live.work.abort();
         }
     }
 
@@ -1738,6 +1807,100 @@ mod tests {
         );
         let empty = offloads("compact = true\nauto_approve = true", Ok("  "));
         assert!(empty.offload(job(TaskKind::Compact)).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn advisor_with_project_files_gets_explore_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().to_string_lossy().into_owned();
+        let slow = |settings: &str, delay: Duration| {
+            let config = Config::parse(&format!("[antigravity]\n{settings}")).unwrap();
+            Offloads::memory(
+                Arc::new(Routing::new(config)),
+                Arc::new(Fake {
+                    answer: Ok("Advice."),
+                    delay,
+                }),
+                Arc::new(Fixed(Vec::new())),
+            )
+        };
+        let advise = || OffloadJob {
+            project: Some(project.clone()),
+            ..job(TaskKind::Advisor)
+        };
+        let between = RUN_TIMEOUT + Duration::from_secs(30);
+
+        let with_files = slow(
+            "advisor = true\nauto_approve = true\nproject_files = true",
+            between,
+        );
+        let answer = with_files.offload(advise()).await;
+        assert_eq!(answer.as_ref().map(|a| a.text.as_str()), Some("Advice."));
+
+        let without_files = slow("advisor = true\nauto_approve = true", between);
+        assert!(without_files.offload(advise()).await.is_none());
+        assert_eq!(
+            without_files.report().entries[0].error.as_deref(),
+            Some("no answer within 240 seconds")
+        );
+
+        let too_slow = slow(
+            "advisor = true\nauto_approve = true\nproject_files = true",
+            EXPLORE_TIMEOUT + Duration::from_secs(1),
+        );
+        assert!(too_slow.offload(advise()).await.is_none());
+        assert_eq!(
+            too_slow.report().entries[0].error.as_deref(),
+            Some("no answer within 420 seconds")
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_offload_marks_entry_failed_and_clears_waiter() {
+        let config = Config::parse("[antigravity]\nadvisor = true\nauto_approve = true").unwrap();
+        let o = Offloads::memory(
+            Arc::new(Routing::new(config)),
+            Arc::new(Fake {
+                answer: Ok("Advice."),
+                delay: Duration::from_secs(60),
+            }),
+            Arc::new(Fixed(Vec::new())),
+        );
+        let handle = tokio::spawn({
+            let o = o.clone();
+            async move { o.offload(job(TaskKind::Advisor)).await }
+        });
+        for _ in 0..200 {
+            if o.report()
+                .entries
+                .first()
+                .is_some_and(|e| !e.steps.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(o.report().entries[0].state, OffloadState::Running);
+        handle.abort();
+        let _ = handle.await;
+        let e = &o.report().entries[0];
+        assert_eq!(e.state, OffloadState::Failed);
+        assert!(e.error.as_ref().is_some_and(|m| m.contains("cancelled")));
+        assert!(!e.steps.is_empty());
+
+        let pending = offloads("advisor = true", Ok("Advice."));
+        let handle = tokio::spawn({
+            let pending = pending.clone();
+            async move { pending.offload(job(TaskKind::Advisor)).await }
+        });
+        let _ = wait_pending(&pending).await;
+        assert_eq!(pending.pending(), 1);
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(pending.pending(), 0);
+        let e = &pending.report().entries[0];
+        assert_eq!(e.state, OffloadState::Failed);
+        assert!(e.error.as_ref().is_some_and(|m| m.contains("cancelled")));
     }
 
     #[tokio::test]

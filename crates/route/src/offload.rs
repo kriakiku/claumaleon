@@ -51,12 +51,14 @@ refused.";
 const NO_TOOLS: &str = "Do not use any tools and do not read or change files: answer from the \
 transcript alone.";
 
-const ADVISOR_FILES: &str = "Your working directory is the folder the conversation worked in: \
-read its files (decision records, docs, the code the executor works on) when they help you \
-check the executor's plan against the project's rules. Files outside your working directory \
-(and the directories named at the end, if any) cannot be read: do not try, and when something you would check lies outside it, advise from \
-the transcript. Only read: never change files, that is refused. Whatever you could or could \
-not read, always end with your advice.";
+const ADVISOR_FILES: &str = "Your working directory is the folder the conversation worked in. \
+Most of what you need is already in the transcript; read files there (decision records, docs, \
+the code the executor works on) only selectively to verify key assumptions or project rules, \
+not to explore the whole repository—the executor is waiting, so keep reads to a handful of \
+targeted files and answer promptly. Files outside your working directory (and the directories \
+named at the end, if any) cannot be read: do not try, and when something you would check lies \
+outside it, advise from the transcript. Only read: never change files, that is refused. \
+Whatever you could or could not read, always end with your advice.";
 
 /// What a prompt that lets the agent read files gains when it may also run read-only commands
 /// (claumaleon's ACP client grants only those, sandboxed).
@@ -499,6 +501,7 @@ mod tests {
         assert!(p.starts_with(ADVISOR_SYSTEM) && p.contains(NO_TOOLS));
         let with_files = advisor_prompt(&body, &[], true).unwrap();
         assert!(with_files.contains(ADVISOR_FILES) && !with_files.contains(NO_TOOLS));
+        assert!(with_files.contains("selectively"));
         assert!(p.contains("halfway"));
         assert!(p.ends_with("Give the executor your advice now."));
     }
